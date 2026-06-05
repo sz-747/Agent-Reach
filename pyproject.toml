@@ -1,6 +1,6 @@
 [project]
 name = "agent-reach"
-version = "1.4.0"
+version = "1.6.0"
 description = "Give your AI Agent eyes to see the entire internet. Search + Read 10+ platforms."
 readme = "README.md"
 license = {text = "MIT"}
@@ -40,7 +40,10 @@ dependencies = [
 [project.optional-dependencies]
 browser = ["playwright>=1.40"]
 cookies = ["browser-cookie3>=0.19"]
-all = ["playwright>=1.40", "mcp[cli]>=1.0", "browser-cookie3>=0.19"]
+mcp = ["mcp[cli]>=1.0"]
+validation = ["pydantic>=2.0"]
+native-x = ["twscrape>=0.18"]
+all = ["playwright>=1.40", "mcp[cli]>=1.0", "browser-cookie3>=0.19", "pydantic>=2.0", "twscrape>=0.18"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",

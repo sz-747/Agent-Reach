@@ -1,228 +1,304 @@
-# 社交媒体 & 社区
+# Social Media & Communities
 
-小红书、抖音、Twitter/X、微博、B站、V2EX、Reddit。
+Xiaohongshu, Douyin, Twitter/X, Weibo, Bilibili, V2EX, Reddit.
 
-## 小红书 / XiaoHongShu (xhs-cli)
+## Xiaohongshu / XiaoHongShu (xhs-cli)
 
-### 稳定可用的命令
+### Stable, reliable commands
 
 ```bash
-# 搜索笔记（推荐入口）
+# Search notes (recommended entry point)
 xhs search "query"
 
-# 阅读笔记详情（必须用搜索结果中的 URL 或 ID，不能裸 note_id）
+# Read note details (must use a URL or ID from search results, not a bare note_id)
 xhs read NOTE_ID_OR_URL
 
-# 查看评论
+# View comments
 xhs comments NOTE_ID_OR_URL
 
-# 浏览热门
+# Browse trending
 xhs hot
 
-# 推荐 feed
+# Recommended feed
 xhs feed
 ```
 
-### 已知不稳定的命令（v0.6.4）
+### Known unstable commands (v0.6.4)
 
 ```bash
-# 以下命令当前可能返回 API error，谨慎使用：
-xhs user USER_ID          # 可能返回 {code: -1}
-xhs user-posts USER_ID    # 可能返回 {code: -1}
-xhs favorites              # 可能返回 API error
+# The following commands may currently return an API error, use with caution:
+xhs user USER_ID          # may return {code: -1}
+xhs user-posts USER_ID    # may return {code: -1}
+xhs favorites              # may return an API error
 ```
 
-### 重要注意事项
+### Important notes
 
-> **安装**: `pipx install xiaohongshu-cli`，然后 `xhs login`（自动从浏览器提取 Cookie）。
+> **Install**: `pipx install xiaohongshu-cli`, then `xhs login` (automatically extracts the Cookie from the browser).
 >
-> **xsec_token 限制**: 小红书强制 xsec_token 机制，**不能直接用裸 note_id 去读**。正确流程是：先 `xhs search` 或 `xhs feed` 获取结果，再用结果中的 URL/ID 去 `xhs read`。直接构造 note_id 会被拦截。
+> **xsec_token restriction**: Xiaohongshu enforces an xsec_token mechanism, so you **cannot read directly with a bare note_id**. The correct flow is: first run `xhs search` or `xhs feed` to get results, then use the URL/ID from the results with `xhs read`. Manually constructing a note_id will be blocked.
 >
-> **频率控制**: 高频请求（批量搜索、深翻评论）会触发验证码，这是平台限制无法绕过。建议每次操作间隔 2-3 秒。
+> **Rate limiting**: High-frequency requests (bulk searches, deep comment paging) will trigger a CAPTCHA; this is a platform restriction that cannot be bypassed. We recommend leaving a 2-3 second interval between operations.
 >
-> **POST 操作风险**: 发帖(post)、评论(comment)、点赞(like) 等写操作在 v0.6.x 可能因签名问题返回 406。如需使用，建议降级到 v0.3.5 (`pipx install xiaohongshu-cli==0.3.5`)。
+> **POST operation risks**: Write operations such as posting (post), commenting (comment), and liking (like) may return 406 in v0.6.x due to signature issues. If you need them, we recommend downgrading to v0.3.5 (`pipx install xiaohongshu-cli==0.3.5`).
 
-## 抖音 / Douyin
+## Douyin / Douyin
 
-### 安装与配置
+### Install & configure
 
-`douyin-mcp-server` 是 **stdio 模式**的 MCP server，需先安装再注册到 mcporter：
+`douyin-mcp-server` is a **stdio-mode** MCP server; you must install it first, then register it with mcporter:
 
 ```bash
-# 1. 安装
+# 1. Install
 pipx install douyin-mcp-server
 
-# 2. 查找安装路径
+# 2. Find the install path
 pipx runpip douyin-mcp-server show -f 2>/dev/null | grep "Location" \
   || find ~/.local -name "douyin-mcp-server" 2>/dev/null | head -1
 
-# 3. 注册到 mcporter（使用 stdio 模式，将路径替换为上一步的输出）
+# 3. Register with mcporter (using stdio mode, replace the path with the output of the previous step)
 mcporter config add douyin --command "/path/to/douyin-mcp-server" --scope home
 ```
 
-> **注意**：`agent-reach install --channels douyin` 暂不支持抖音渠道（抖音在"可选渠道待解锁"列表）。
-> HTTP 模式（`mcporter config add douyin http://localhost:18070/mcp`）**无法正常工作**，请使用上方 stdio 方式。
+> **Note**: `agent-reach install --channels douyin` does not yet support the Douyin channel (Douyin is in the "optional channels pending unlock" list).
+> HTTP mode (`mcporter config add douyin http://localhost:18070/mcp`) **does not work properly**, please use the stdio method above.
 
-### 用法
+### Usage
 
 ```bash
-# 解析视频信息
+# Parse video info
 mcporter call 'douyin.parse_douyin_video_info(share_link: "https://v.douyin.com/xxx/")'
 
-# 获取无水印下载链接
+# Get watermark-free download link
 mcporter call 'douyin.get_douyin_download_link(share_link: "https://v.douyin.com/xxx/")'
 
-# 提取视频文案
+# Extract video transcript
 mcporter call 'douyin.extract_douyin_text(share_link: "https://v.douyin.com/xxx/")'
 ```
 
-> **无需登录**
+> **No login required**
 
 ## Twitter/X (twitter-cli)
 
-### 稳定命令
+### Stable commands
 
 ```bash
-# 首页时间线（最稳定）
+# Home timeline (most stable)
 twitter feed -n 20
 
-# 读取单条推文（含回复）
+# Read a single tweet (including replies)
 twitter tweet URL_OR_ID
 
-# 读取长文 / X Article
+# Read a long post / X Article
 twitter article URL_OR_ID
 
-# 用户时间线
+# User timeline
 twitter user-posts @username -n 20
 
-# 用户资料
+# User profile
 twitter user @username
 ```
 
-### 可能不稳定的命令
+### Potentially unstable commands
 
 ```bash
-# 搜索推文（Twitter 频繁改 GraphQL 端点，可能 404）
+# Search tweets (Twitter frequently changes its GraphQL endpoint, may 404)
 twitter search "query" -n 10
-# 如果 search 返回 404，升级 twitter-cli：pipx upgrade twitter-cli
+# If search returns 404, upgrade twitter-cli: pipx upgrade twitter-cli
 
-# likes（2024 年后只能看自己的，平台限制）
+# likes (after 2024 you can only see your own, a platform restriction)
 twitter likes
 ```
 
-### 重要注意事项
+### Important notes
 
-> **安装**: `pipx install twitter-cli`（确保 v0.8.5+）
+> **Install**: `pipx install twitter-cli` (make sure it's v0.8.5+)
 >
-> **认证**: 推荐用 Cookie-Editor 导出后设置环境变量 `TWITTER_AUTH_TOKEN` + `TWITTER_CT0`。自动提取在 SSH/Docker/无头环境不可用。
+> **Authentication**: We recommend exporting with Cookie-Editor and then setting the environment variables `TWITTER_AUTH_TOKEN` + `TWITTER_CT0`. Automatic extraction is not available in SSH/Docker/headless environments.
 >
-> **IP 风控**: 不要在 VPS/数据中心 IP 上频繁调用，尤其是 followers/following，有封号风险。使用住宅代理或本地环境。
+> **IP risk control**: Do not make frequent calls on a VPS/data-center IP, especially followers/following, as there is a risk of being banned. Use a residential proxy or a local environment.
 >
-> **search 可能失效**: Twitter 频繁修改 GraphQL API，search 命令可能随时返回 404。如遇到，先 `pipx upgrade twitter-cli`。如果最新版仍不行，说明上游还没跟上 Twitter 的改动，用 `twitter feed` 替代。
+> **search may break**: Twitter frequently modifies its GraphQL API, and the search command may return 404 at any time. If you hit this, first run `pipx upgrade twitter-cli`. If the latest version still doesn't work, it means the upstream hasn't caught up with Twitter's changes yet; use `twitter feed` instead.
 >
-> **输出格式**: 建议用 `--yaml` 或 `--json` 获得结构化输出，对 AI agent 更友好。
+> **Output format**: We recommend using `--yaml` or `--json` for structured output, which is friendlier for AI agents.
 
-## 微博 / Weibo
+### Follow-list digest via Agent-Reach's own MCP server
+
+Besides the raw `twitter-cli` commands above, Agent-Reach ships its **own** MCP
+server with two read-only tools that return a curated follow-list's recent
+**original** posts (replies and reposts/retweets excluded) as a stable JSON shape
+the project owns. Reach for these when you want a clean cross-account digest;
+reach for `twitter user-posts` when you want one account's full raw timeline.
+
+**Register the server once** (on the consuming agent's machine):
 
 ```bash
-# 使用 Jina Reader 读取
+pip install agent-reach[mcp]
+
+# Claude Code:
+claude mcp add agent-reach -- python -m agent_reach.integrations.mcp_server
+
+# …or any MCP client that reads JSON config (Claude Desktop, mcporter):
+#   "mcpServers": {
+#     "agent-reach": { "command": "python", "args": ["-m", "agent_reach.integrations.mcp_server"] }
+#   }
+```
+
+Prerequisites: X cookies configured (`agent-reach configure`) and the `twitter`
+CLI resolvable in the server's environment. Run `agent-reach doctor` to confirm.
+
+**Tools** (call them as native MCP tools once registered, or via mcporter):
+
+```bash
+# fetch_follows(handles?: string[], count?: int = 10)
+#   Omit handles to read the saved follow-list at ~/.agent-reach/follow.txt.
+mcporter call 'agent-reach.fetch_follows(handles: ["sama", "OpenAI"], count: 10)'
+mcporter call 'agent-reach.fetch_follows()'
+
+# fetch_user_posts(handle: string, count?: int = 10) — single account
+mcporter call 'agent-reach.fetch_user_posts(handle: "sama", count: 5)'
+```
+
+**Response shape** (original posts only):
+
+```json
+{
+  "ok": true,
+  "count": 1,
+  "accounts": [
+    {
+      "handle": "sama",
+      "display_name": "Sam Altman",
+      "fetched_count": 1,
+      "error": null,
+      "posts": [
+        {
+          "id": "1799…",
+          "handle": "sama",
+          "text": "…",
+          "created_at": "2026-06-05T10:00:00+00:00",
+          "url": "https://x.com/sama/status/1799…",
+          "likes": 1234,
+          "retweets": 56
+        }
+      ]
+    }
+  ]
+}
+```
+
+> - **Partial failure is structured, not fatal**: a handle that fails (rate limit,
+>   suspended, etc.) gets a non-null `error` on its account; siblings still return
+>   their posts and the overall call stays `"ok": true`.
+> - **Setup failure** (no cookies; `handles` omitted and the follow-list is
+>   missing/empty) returns `{"ok": false, "error": "…"}` — an actionable message,
+>   never a tool crash.
+> - **`count` is clamped to `[1, 50]`** (default `10`). Every post lands in your
+>   context window, so prefer small counts; asking for more is clamped, not honored.
+> - **Credentials never appear in tool output** — cookies are read from
+>   `~/.agent-reach/config.yaml` and injected only into the subprocess environment.
+
+## Weibo / Weibo
+
+```bash
+# Read using Jina Reader
 curl -s "https://r.jina.ai/https://weibo.com/USER_ID/POST_ID"
 ```
 
-> 微博主要通过网页抓取，推荐使用通用网页读取方式。
+> Weibo is mainly accessed via web scraping; we recommend using the general web reading method.
 
-## B站 / Bilibili
+## Bilibili / Bilibili
 
 ```bash
-# 获取视频元数据
+# Get video metadata
 yt-dlp --dump-json "https://www.bilibili.com/video/BVxxx"
 
-# 下载字幕
+# Download subtitles
 yt-dlp --write-sub --write-auto-sub --sub-lang "zh-Hans,zh,en" --convert-subs vtt --skip-download -o "/tmp/%(id)s" "URL"
 ```
 
-> **注意**: 服务器 IP 可能遇到 412 错误。使用 `--cookies-from-browser chrome` 或配置代理。
+> **Note**: Server IPs may hit a 412 error. Use `--cookies-from-browser chrome` or configure a proxy.
 
-## V2EX (公开 API)
+## V2EX (public API)
 
-无需认证，直接调用公开 API。
+No authentication required; call the public API directly.
 
-### 热门主题
+### Trending topics
 
 ```bash
 curl -s "https://www.v2ex.com/api/topics/hot.json" -H "User-Agent: agent-reach/1.0"
 ```
 
-### 节点主题
+### Node topics
 
 ```bash
-# node_name 如: python, tech, jobs, qna, programmers
+# node_name e.g.: python, tech, jobs, qna, programmers
 curl -s "https://www.v2ex.com/api/topics/show.json?node_name=python&page=1" -H "User-Agent: agent-reach/1.0"
 ```
 
-### 主题详情
+### Topic details
 
 ```bash
-# topic_id 从 URL 获取，如 https://www.v2ex.com/t/1234567
+# topic_id is taken from the URL, e.g. https://www.v2ex.com/t/1234567
 curl -s "https://www.v2ex.com/api/topics/show.json?id=TOPIC_ID" -H "User-Agent: agent-reach/1.0"
 ```
 
-### 主题回复
+### Topic replies
 
 ```bash
 curl -s "https://www.v2ex.com/api/replies/show.json?topic_id=TOPIC_ID&page=1" -H "User-Agent: agent-reach/1.0"
 ```
 
-### 用户信息
+### User info
 
 ```bash
 curl -s "https://www.v2ex.com/api/members/show.json?username=USERNAME" -H "User-Agent: agent-reach/1.0"
 ```
 
-### Python 调用示例
+### Python usage example
 
 ```python
 from agent_reach.channels.v2ex import V2EXChannel
 
 ch = V2EXChannel()
 
-# 获取热门帖子
+# Get trending posts
 topics = ch.get_hot_topics(limit=10)
 for t in topics:
-    print(f"[{t['node_title']}] {t['title']} ({t['replies']} 回复)")
+    print(f"[{t['node_title']}] {t['title']} ({t['replies']} replies)")
 
-# 获取节点帖子
+# Get node posts
 node_topics = ch.get_node_topics("python", limit=5)
 
-# 获取帖子详情 + 回复
+# Get post details + replies
 topic = ch.get_topic(1234567)
 print(topic["title"], "—", topic["author"])
 
-# 获取用户信息
+# Get user info
 user = ch.get_user("Livid")
 ```
 
-> **节点列表**: https://www.v2ex.com/planes
+> **Node list**: https://www.v2ex.com/planes
 
 ## Reddit (rdt-cli)
 
 ```bash
-# 搜索帖子
+# Search posts
 rdt search "query" --limit 10
 
-# 读帖子全文 + 评论
+# Read full post + comments
 rdt read POST_ID
 
-# 浏览 subreddit
+# Browse a subreddit
 rdt sub python --limit 20
 
-# 浏览热门
+# Browse trending
 rdt popular --limit 10
 
-# 浏览 /r/all
+# Browse /r/all
 rdt all --limit 10
 ```
 
-> **安装**: `pipx install rdt-cli`（确保 v0.4.2+）。无需登录即可搜索和阅读。
-> 需要登录的功能：`rdt feed --subs-only`（订阅列表）、`rdt saved`（收藏）。
-> 建议使用 `--yaml` 输出，对 AI agent 更友好。
+> **Install**: `pipx install rdt-cli` (make sure it's v0.4.2+). You can search and read without logging in.
+> Features that require login: `rdt feed --subs-only` (subscription list), `rdt saved` (favorites).
+> We recommend using `--yaml` output, which is friendlier for AI agents.

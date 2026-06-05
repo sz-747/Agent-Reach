@@ -3,12 +3,13 @@
 
 import shutil
 import subprocess
+
 from .base import Channel
 
 
 class TwitterChannel(Channel):
     name = "twitter"
-    description = "Twitter/X 推文"
+    description = "Twitter/X tweets"
     backends = ["twitter-cli", "bird CLI (legacy)"]
     tier = 1
 
@@ -18,7 +19,15 @@ class TwitterChannel(Channel):
         return "x.com" in d or "twitter.com" in d
 
     def check(self, config=None):
-        # Prefer twitter-cli, fallback to bird/birdx
+        # The active X fetch backend (config ``x_backend``, default twitter_cli)
+        # decides what "ready" means. The twscrape backend is opt-in (the native-x
+        # extra), so when it is selected we report its readiness instead of the
+        # twitter-cli binary's — and flag a selected-but-uninstalled extra before a
+        # fetch hits it.
+        if self._active_backend(config) == "twscrape":
+            return self._check_twscrape_backend()
+
+        # Default path (unchanged): prefer twitter-cli, fall back to bird/birdx.
         twitter = shutil.which("twitter")
         bird = shutil.which("bird") or shutil.which("birdx")
 
@@ -28,11 +37,37 @@ class TwitterChannel(Channel):
             return self._check_bird(bird)
         else:
             return "warn", (
-                "Twitter CLI 未安装。安装方式：\n"
+                "Twitter CLI not installed. Installation:\n"
                 "  pipx install twitter-cli\n"
-                "或：\n"
+                "or:\n"
                 "  uv tool install twitter-cli"
             )
+
+    def _active_backend(self, config=None) -> str:
+        """Resolve the configured X fetch backend name (default ``twitter_cli``)."""
+        try:
+            from agent_reach.config import DEFAULT_X_BACKEND, Config
+
+            cfg = config if config is not None else Config()
+            return str(cfg.get("x_backend", DEFAULT_X_BACKEND)).lower()
+        except Exception:
+            return "twitter_cli"
+
+    def _check_twscrape_backend(self):
+        """Report readiness of the opt-in twscrape backend (native-x extra)."""
+        try:
+            import twscrape  # noqa: F401  (presence probe only)
+        except ImportError:
+            return "warn", (
+                "X backend is set to 'twscrape' but the native-x extra is not installed.\n"
+                "  Fix: pip install agent-reach[native-x]\n"
+                "  Or set x_backend back to twitter_cli (the default) in "
+                "~/.agent-reach/config.yaml"
+            )
+        return "ok", (
+            "X backend 'twscrape' active (native-x extra installed; cookie-seeded, "
+            "in-process fetch). twitter_cli remains the default fallback."
+        )
 
     def _check_twitter_cli(self, binary: str):
         try:
@@ -43,22 +78,22 @@ class TwitterChannel(Channel):
             output = (r.stdout or "") + (r.stderr or "")
             if r.returncode == 0 and "ok: true" in output:
                 return "ok", (
-                    "twitter-cli 完整可用（搜索、读推文、时间线、长文/Article、"
-                    "用户查询、Thread）"
+                    "twitter-cli fully available (search, read tweets, timeline, long-form/Article, "
+                    "user lookup, thread)"
                 )
             if "not_authenticated" in output:
                 return "warn", (
-                    "twitter-cli 已安装但未认证。设置方式：\n"
+                    "twitter-cli installed but Not authenticated. Setup:\n"
                     "  export TWITTER_AUTH_TOKEN=\"xxx\"\n"
                     "  export TWITTER_CT0=\"yyy\"\n"
-                    "或确保已在浏览器中登录 x.com"
+                    "or make sure you are logged in to x.com in a browser"
                 )
             return "warn", (
-                "twitter-cli 已安装但认证检查失败。运行：\n"
-                "  twitter -v status 查看详细信息"
+                "twitter-cli installed but authentication check failed. Run:\n"
+                "  twitter -v status for detailed information"
             )
         except Exception:
-            return "warn", "twitter-cli 已安装但连接失败"
+            return "warn", "twitter-cli installed but connection failed"
 
     def _check_bird(self, binary: str):
         try:
@@ -68,15 +103,15 @@ class TwitterChannel(Channel):
             )
             output = (r.stdout or "") + (r.stderr or "")
             if r.returncode == 0:
-                return "ok", "bird CLI 可用（读取、搜索推文，含长文/X Article）"
+                return "ok", "bird CLI available (read, search tweets, including long-form/X Article)"
             if "Missing credentials" in output or "missing" in output.lower():
                 return "warn", (
-                    "bird CLI 已安装但未配置认证。设置环境变量：\n"
+                    "bird CLI installed but Authentication not configured. Set environment variables:\n"
                     "  export AUTH_TOKEN=\"xxx\"\n"
                     "  export CT0=\"yyy\""
                 )
             return "warn", (
-                "bird CLI 已安装但认证检查失败。"
+                "bird CLI installed but authentication check failed."
             )
         except Exception:
-            return "warn", "bird CLI 已安装但连接失败"
+            return "warn", "bird CLI installed but connection failed"

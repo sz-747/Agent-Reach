@@ -60,7 +60,7 @@ class TestV2EXChannel:
         )
         status, msg = V2EXChannel().check()
         assert status == "ok"
-        assert "公开 API 可用" in msg
+        assert "Public API available" in msg
 
     def test_check_warn_when_api_unreachable(self, monkeypatch):
         import urllib.request
@@ -71,7 +71,7 @@ class TestV2EXChannel:
         monkeypatch.setattr(urllib.request, "urlopen", raise_error)
         status, msg = V2EXChannel().check()
         assert status == "warn"
-        assert "失败" in msg
+        assert "failed" in msg
 
     # ------------------------------------------------------------------ #
     # get_hot_topics
@@ -83,16 +83,16 @@ class TestV2EXChannel:
         fake_data = [
             {
                 "id": 111,
-                "title": "Python 3.13 发布了",
+                "title": "Python 3.13 has been released",
                 "url": "https://www.v2ex.com/t/111",
                 "replies": 42,
-                "content": "发布公告内容",
+                "content": "Release announcement content",
                 "created": 1700000000,
                 "node": {"name": "python", "title": "Python"},
             },
             {
                 "id": 222,
-                "title": "Rust 好学吗",
+                "title": "Is Rust easy to learn",
                 "url": "https://www.v2ex.com/t/222",
                 "replies": 10,
                 "content": "",
@@ -117,7 +117,7 @@ class TestV2EXChannel:
         topics = V2EXChannel().get_hot_topics(limit=5)
         assert len(topics) == 2
         assert topics[0]["id"] == 111
-        assert topics[0]["title"] == "Python 3.13 发布了"
+        assert topics[0]["title"] == "Python 3.13 has been released"
         assert topics[0]["replies"] == 42
         assert topics[0]["node_name"] == "python"
         assert topics[0]["node_title"] == "Python"
@@ -169,10 +169,10 @@ class TestV2EXChannel:
         fake_data = [
             {
                 "id": 333,
-                "title": "Flask 部署问题",
+                "title": "Flask deployment problem",
                 "url": "https://www.v2ex.com/t/333",
                 "replies": 5,
-                "content": "求帮助",
+                "content": "Need help",
                 "created": 1710000000,
                 "node": {"name": "python", "title": "Python"},
             }
@@ -188,7 +188,7 @@ class TestV2EXChannel:
         assert len(topics) == 1
         assert topics[0]["id"] == 333
         assert topics[0]["node_name"] == "python"
-        assert topics[0]["title"] == "Flask 部署问题"
+        assert topics[0]["title"] == "Flask deployment problem"
         assert topics[0]["created"] == 1710000000
 
     # ------------------------------------------------------------------ #
@@ -201,11 +201,11 @@ class TestV2EXChannel:
         topic_data = [
             {
                 "id": 999,
-                "title": "测试帖子",
+                "title": "Test post",
                 "url": "https://www.v2ex.com/t/999",
-                "content": "帖子正文",
+                "content": "Post body",
                 "replies": 2,
-                "node": {"name": "qna", "title": "问与答"},
+                "node": {"name": "qna", "title": "Q&A"},
                 "member": {"username": "alice"},
                 "created": 1700000000,
             }
@@ -213,12 +213,12 @@ class TestV2EXChannel:
         replies_data = [
             {
                 "member": {"username": "bob"},
-                "content": "第一条回复",
+                "content": "First reply",
                 "created": 1700000100,
             },
             {
                 "member": {"username": "carol"},
-                "content": "第二条回复",
+                "content": "Second reply",
                 "created": 1700000200,
             },
         ]
@@ -241,12 +241,12 @@ class TestV2EXChannel:
         result = V2EXChannel().get_topic(999)
 
         assert result["id"] == 999
-        assert result["title"] == "测试帖子"
+        assert result["title"] == "Test post"
         assert result["author"] == "alice"
         assert result["node_name"] == "qna"
         assert len(result["replies"]) == 2
         assert result["replies"][0]["author"] == "bob"
-        assert result["replies"][1]["content"] == "第二条回复"
+        assert result["replies"][1]["content"] == "Second reply"
 
     def test_get_topic_handles_empty_replies(self, monkeypatch):
         import urllib.request
@@ -254,11 +254,11 @@ class TestV2EXChannel:
         topic_data = [
             {
                 "id": 1,
-                "title": "孤独帖子",
+                "title": "Lonely post",
                 "url": "https://www.v2ex.com/t/1",
                 "content": "",
                 "replies": 0,
-                "node": {"name": "offtopic", "title": "水"},
+                "node": {"name": "offtopic", "title": "Off-topic"},
                 "member": {"username": "dave"},
                 "created": 0,
             }
@@ -343,7 +343,7 @@ class TestXueqiuChannel:
         fake_response_data = {
             "data": {
                 "items": [
-                    {"quote": {"symbol": "SH000001", "name": "上证指数", "current": 3200.0}}
+                    {"quote": {"symbol": "SH000001", "name": "SSE Composite Index", "current": 3200.0}}
                 ]
             }
         }
@@ -361,7 +361,7 @@ class TestXueqiuChannel:
         monkeypatch.setattr(xueqiu_mod._opener, "open", lambda req, timeout=None: FakeResponse())
         status, msg = XueqiuChannel().check()
         assert status == "ok"
-        assert "公开 API 可用" in msg
+        assert "Public API available" in msg
 
     def test_check_warn_when_api_unreachable(self, monkeypatch):
         import agent_reach.channels.xueqiu as xueqiu_mod
@@ -374,7 +374,7 @@ class TestXueqiuChannel:
         monkeypatch.setattr(xueqiu_mod._opener, "open", raise_error)
         status, msg = XueqiuChannel().check()
         assert status == "warn"
-        assert "失败" in msg
+        assert "failed" in msg
 
     # ------------------------------------------------------------------ #
     # get_stock_quote
@@ -391,7 +391,7 @@ class TestXueqiuChannel:
                     {
                         "quote": {
                             "symbol": "SH600519",
-                            "name": "贵州茅台",
+                            "name": "Kweichow Moutai",
                             "current": 1800.0,
                             "percent": 1.5,
                             "chg": 26.6,
@@ -424,7 +424,7 @@ class TestXueqiuChannel:
         monkeypatch.setattr(xueqiu_mod._opener, "open", lambda req, timeout=None: FakeResponse())
         quote = XueqiuChannel().get_stock_quote("SH600519")
         assert quote["symbol"] == "SH600519"
-        assert quote["name"] == "贵州茅台"
+        assert quote["name"] == "Kweichow Moutai"
         assert quote["current"] == 1800.0
         assert quote["percent"] == 1.5
         assert quote["volume"] == 12345678
@@ -440,8 +440,8 @@ class TestXueqiuChannel:
 
         fake_data = {
             "stocks": [
-                {"code": "SH600519", "name": "贵州茅台", "exchange": "SHA"},
-                {"code": "SZ000858", "name": "五粮液", "exchange": "SZA"},
+                {"code": "SH600519", "name": "Kweichow Moutai", "exchange": "SHA"},
+                {"code": "SZ000858", "name": "Wuliangye", "exchange": "SZA"},
             ]
         }
 
@@ -456,10 +456,10 @@ class TestXueqiuChannel:
                 return json.dumps(fake_data).encode()
 
         monkeypatch.setattr(xueqiu_mod._opener, "open", lambda req, timeout=None: FakeResponse())
-        results = XueqiuChannel().search_stock("茅台", limit=5)
+        results = XueqiuChannel().search_stock("Moutai", limit=5)
         assert len(results) == 2
         assert results[0]["symbol"] == "SH600519"
-        assert results[0]["name"] == "贵州茅台"
+        assert results[0]["name"] == "Kweichow Moutai"
         assert results[1]["exchange"] == "SZA"
 
     # ------------------------------------------------------------------ #
@@ -485,8 +485,8 @@ class TestXueqiuChannel:
 
         fake_data = {
             "list": [
-                make_item(111, "市场分析", "<p>今天大盘走势&amp;分析</p>", "投资者A", 42, "/1234567890/111"),
-                make_item(222, "", "短评", "投资者B", 10, "/9876543210/222"),
+                make_item(111, "Market analysis", "<p>Today's market trend &amp; analysis</p>", "InvestorA", 42, "/1234567890/111"),
+                make_item(222, "", "Short comment", "InvestorB", 10, "/9876543210/222"),
             ]
         }
 
@@ -504,9 +504,9 @@ class TestXueqiuChannel:
         posts = XueqiuChannel().get_hot_posts(limit=10)
         assert len(posts) == 2
         assert posts[0]["id"] == 111
-        assert posts[0]["author"] == "投资者A"
+        assert posts[0]["author"] == "InvestorA"
         assert posts[0]["likes"] == 42
-        assert "今天大盘走势&分析" in posts[0]["text"]  # HTML stripped
+        assert "Today's market trend & analysis" in posts[0]["text"]  # HTML stripped
         assert "<p>" not in posts[0]["text"]
         assert posts[0]["url"] == "https://xueqiu.com/1234567890/111"
 
@@ -558,9 +558,9 @@ class TestXueqiuChannel:
         fake_data = {
             "data": {
                 "items": [
-                    {"code": "SH600519", "name": "贵州茅台", "current": 1800.0, "percent": 1.5},
-                    {"code": "SZ000858", "name": "五粮液", "current": 160.0, "percent": -0.8},
-                    {"code": "SH601318", "name": "中国平安", "current": 45.0, "percent": 0.3},
+                    {"code": "SH600519", "name": "Kweichow Moutai", "current": 1800.0, "percent": 1.5},
+                    {"code": "SZ000858", "name": "Wuliangye", "current": 160.0, "percent": -0.8},
+                    {"code": "SH601318", "name": "Ping An", "current": 45.0, "percent": 0.3},
                 ]
             }
         }
@@ -723,7 +723,7 @@ class TestXiaoHongShuChannel:
 
         status, msg = XiaoHongShuChannel().check()
         assert status == "ok"
-        assert "完整可用" in msg
+        assert "Fully available" in msg
 
     def test_reports_warn_when_not_authenticated(self, monkeypatch):
         monkeypatch.setattr(shutil, "which", lambda _: "/usr/local/bin/xhs")
