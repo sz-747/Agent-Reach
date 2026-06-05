@@ -594,3 +594,98 @@ class TestDriftDetection:
         res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
         err = res.error or ""
         assert "auth_token" not in err and "ct0" not in err
+
+
+# ── U6: pluggable fetch backend ───────────────────────────────────────────────
+
+
+class _RecordingBackend:
+    """A minimal XFetchBackend that records calls and returns canned domain objects.
+
+    Satisfies the structural Protocol (fetch_handle / fetch_article_text /
+    preflight) without shelling out — it ignores env/twitter_exe, as a non-CLI
+    backend is allowed to.
+    """
+
+    name = "recording"
+
+    def __init__(self, raises=None):
+        self.handles_seen = []
+        self.preflight_called = False
+        self._raises = raises
+
+    def fetch_handle(self, handle, count, env, timeout=60, twitter_exe=None):
+        self.handles_seen.append(handle)
+        if self._raises is not None:
+            raise self._raises
+        return AccountResult(handle, "@" + handle, [_tweet_post(handle)], None, 1)
+
+    def fetch_article_text(self, tweet_id, env, timeout=60, twitter_exe=None):
+        return ""
+
+    def preflight(self, env, twitter_exe, timeout=x_fetch.PREFLIGHT_TIMEOUT):
+        self.preflight_called = True
+
+
+class TestPluggableBackend:
+    def _quiet_auth(self, monkeypatch):
+        # The cookie/binary preconditions are twitter-cli's; silence them so the
+        # injected backend is what's under test, not auth plumbing.
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+
+    def test_default_backend_is_twitter_cli(self):
+        from agent_reach.config import DEFAULT_X_BACKEND
+
+        backend = x_fetch.get_backend(name=DEFAULT_X_BACKEND)
+        assert isinstance(backend, x_fetch.TwitterCliBackend)
+        assert backend.name == "twitter_cli"
+
+    def test_no_config_key_resolves_to_default(self, tmp_path):
+        from agent_reach.config import Config
+
+        cfg = Config(config_path=tmp_path / "config.yaml")  # empty, no x_backend
+        assert isinstance(x_fetch.get_backend(config=cfg), x_fetch.TwitterCliBackend)
+
+    def test_default_backend_satisfies_protocol(self):
+        assert isinstance(x_fetch.TwitterCliBackend(), x_fetch.XFetchBackend)
+        assert isinstance(_RecordingBackend(), x_fetch.XFetchBackend)
+
+    def test_explicit_backend_is_driven_by_fetch_accounts(self, monkeypatch):
+        self._quiet_auth(monkeypatch)
+        backend = _RecordingBackend()
+        results = fetch_accounts(["a", "b"], 5, backend=backend)
+        assert backend.preflight_called is True            # backend preflight ran
+        assert sorted(backend.handles_seen) == ["a", "b"]  # both handles dispatched
+        assert [r.handle for r in results] == ["a", "b"]   # input order preserved
+
+    def test_backend_selected_via_config(self, monkeypatch, tmp_path):
+        from agent_reach.config import Config
+
+        monkeypatch.setitem(x_fetch._BACKENDS, "recording", _RecordingBackend)
+        cfg = Config(config_path=tmp_path / "config.yaml")
+        cfg.set("x_backend", "recording")
+        assert isinstance(x_fetch.get_backend(config=cfg), _RecordingBackend)
+
+    def test_unknown_backend_falls_back_to_default(self, tmp_path):
+        from agent_reach.config import Config
+
+        cfg = Config(config_path=tmp_path / "config.yaml")
+        cfg.set("x_backend", "nonexistent-backend")
+        assert isinstance(x_fetch.get_backend(config=cfg), x_fetch.TwitterCliBackend)
+
+    def test_misbehaving_backend_error_is_captured_not_raised(self, monkeypatch):
+        # A backend that raises (violating never-raise) must still surface as a
+        # per-handle AccountResult.error — the orchestrator enforces R5.
+        self._quiet_auth(monkeypatch)
+        backend = _RecordingBackend(raises=RuntimeError("backend kaboom"))
+        results = fetch_accounts(["a"], 5, backend=backend)  # must not raise
+        assert results[0].error is not None
+        assert results[0].posts == []
+
+    def test_returns_domain_objects_never_raw_dicts(self, monkeypatch):
+        # Anti-corruption boundary: fetch_accounts hands back our domain types.
+        self._quiet_auth(monkeypatch)
+        results = fetch_accounts(["openai"], 5, backend=_RecordingBackend())
+        assert isinstance(results[0], AccountResult)
+        assert results[0].posts and all(isinstance(p, Post) for p in results[0].posts)

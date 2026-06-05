@@ -11,6 +11,13 @@ from typing import Any, Optional
 
 import yaml
 
+# Default X fetch backend (U6). The X fetch subsystem is pluggable
+# (see ``agent_reach.x_fetch.XFetchBackend``); this names the backend used when
+# no ``x_backend`` key is set in config (or the ``X_BACKEND`` env var). Only the
+# ``twitter_cli`` backend ships today — this constant is the documented default
+# and single source of truth for it.
+DEFAULT_X_BACKEND = "twitter_cli"
+
 
 class Config:
     """Manages Agent Reach configuration."""

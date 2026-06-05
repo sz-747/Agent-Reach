@@ -34,7 +34,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Protocol, Tuple, runtime_checkable
 from urllib.parse import quote as _urlquote
 
 from loguru import logger
@@ -709,24 +709,144 @@ def _preflight_auth(
     # "ok: true" or any unrecognized output → proceed (fail-open).
 
 
+# ── Pluggable fetch backend (U6, axis A1) ─────────────────────────────────────
+#
+# The fetch is wired to one upstream today: the ``twitter-cli`` binary. To keep
+# Agent-Reach from being permanently welded to that single source, the fetch sits
+# behind a small typed seam — :class:`XFetchBackend`. :func:`fetch_accounts`
+# drives whichever backend is selected (config ``x_backend``; default
+# ``twitter_cli``) instead of touching the binary directly.
+#
+# This ships the *seam plus the existing twitter-cli backend only* — no second
+# backend (a real twscrape / managed-provider backend is a separate, future
+# plan). The point is the anti-corruption boundary: a backend always returns
+# *our* :class:`AccountResult` / :class:`Post` domain objects — already
+# drift-validated (U2), never upstream-shaped dicts — so a future swap cannot leak
+# upstream's shape into consumers. The default backend is a thin adapter over the
+# module-level functions above, so every existing call site and test keeps working
+# unchanged (monkeypatching ``x_fetch.fetch_handle`` / ``_preflight_auth`` still
+# takes effect through it).
+
+
+@runtime_checkable
+class XFetchBackend(Protocol):
+    """The seam every X fetch source must satisfy (PEP 544 structural Protocol).
+
+    Implementations honor the two load-bearing contracts of this module:
+
+    * **never-raise (R5):** :meth:`fetch_handle` captures every failure on
+      ``AccountResult.error`` rather than raising, so one bad handle can't abort a
+      batch. (:func:`_fetch_accounts_concurrent` enforces this even if a backend
+      misbehaves and raises anyway.)
+    * **no-credential-return (R8):** secrets reach the backend out-of-band (the
+      twitter-cli backend reads them from ``env``) and never appear in the returned
+      domain objects.
+
+    ``env`` and ``twitter_exe`` are twitter-cli *transport* details; a backend that
+    doesn't shell out (e.g. a future HTTP/library backend) may ignore them.
+    """
+
+    def fetch_handle(
+        self, handle: str, count: int, env: dict,
+        timeout: int = 60, twitter_exe: Optional[str] = None,
+    ) -> AccountResult: ...
+
+    def fetch_article_text(
+        self, tweet_id: str, env: dict,
+        timeout: int = 60, twitter_exe: Optional[str] = None,
+    ) -> str: ...
+
+    def preflight(
+        self, env: dict, twitter_exe: Optional[str],
+        timeout: int = PREFLIGHT_TIMEOUT,
+    ) -> None:
+        """Whole-run auth gate; raise :class:`XBoardError` to stop before fan-out."""
+        ...
+
+
+class TwitterCliBackend:
+    """Default backend: the existing ``twitter-cli`` code path (U6).
+
+    A thin adapter that delegates to the module-level functions, so monkeypatching
+    ``x_fetch.fetch_handle`` / ``fetch_article_text`` / ``_preflight_auth`` (as the
+    tests do) and every existing import keep working byte-for-byte. The drift
+    validation (U2) and the auth pre-flight (U3) live inside that delegated code —
+    which is exactly the backend boundary the seam promises.
+    """
+
+    name = "twitter_cli"
+
+    def fetch_handle(
+        self, handle: str, count: int, env: dict,
+        timeout: int = 60, twitter_exe: Optional[str] = None,
+    ) -> AccountResult:
+        return fetch_handle(handle, count, env, timeout=timeout, twitter_exe=twitter_exe)
+
+    def fetch_article_text(
+        self, tweet_id: str, env: dict,
+        timeout: int = 60, twitter_exe: Optional[str] = None,
+    ) -> str:
+        return fetch_article_text(tweet_id, env, timeout=timeout, twitter_exe=twitter_exe)
+
+    def preflight(
+        self, env: dict, twitter_exe: Optional[str],
+        timeout: int = PREFLIGHT_TIMEOUT,
+    ) -> None:
+        _preflight_auth(env, twitter_exe, timeout=timeout)
+
+
+# Known backends, keyed by the name used in config (``x_backend``). Only the
+# twitter-cli backend ships today; this dict is the extension point for future ones.
+_BACKENDS = {TwitterCliBackend.name: TwitterCliBackend}
+
+
+def get_backend(name: Optional[str] = None, config: Any = None) -> XFetchBackend:
+    """Resolve the configured fetch backend (default :class:`TwitterCliBackend`).
+
+    Resolution order: an explicit ``name`` → the ``x_backend`` config key (or the
+    ``X_BACKEND`` env var, via :meth:`Config.get`) → the default. An unknown name
+    falls back to the default with a warning rather than raising — Agent-Reach is a
+    glue layer, and an unrecognized backend name shouldn't harden into a crash.
+    """
+    from agent_reach.config import DEFAULT_X_BACKEND
+
+    if name is None:
+        if config is None:
+            try:
+                from agent_reach.config import Config
+
+                config = Config()
+            except Exception:  # pragma: no cover - config read is best-effort here
+                config = None
+        name = config.get("x_backend", DEFAULT_X_BACKEND) if config is not None else DEFAULT_X_BACKEND
+    factory = _BACKENDS.get(str(name).lower())
+    if factory is None:
+        logger.warning("Unknown x_backend {!r}; falling back to {!r}.", name, DEFAULT_X_BACKEND)
+        factory = _BACKENDS[DEFAULT_X_BACKEND]
+    return factory()
+
+
 def _fetch_accounts_concurrent(
     handles: List[str],
     count: int,
     env: dict,
     twitter_exe: Optional[str],
     timeout: int,
+    backend: XFetchBackend,
 ) -> List[AccountResult]:
     """Fetch every handle through a bounded thread pool, preserving input order.
 
-    Each handle runs the existing synchronous :func:`fetch_handle` in a worker
-    thread; ``subprocess.run`` releases the GIL while it waits, so N handles
-    complete in roughly one slot's wall-clock time instead of the sum. In-flight
-    subprocesses stay capped at :data:`MAX_FETCH_CONCURRENCY` (article body
-    fetches run serially inside each worker, so a worker holds at most one).
+    Each handle runs ``backend.fetch_handle`` (the default backend's is the
+    synchronous twitter-cli :func:`fetch_handle`) in a worker thread;
+    ``subprocess.run`` releases the GIL while it waits, so N handles complete in
+    roughly one slot's wall-clock time instead of the sum. In-flight subprocesses
+    stay capped at :data:`MAX_FETCH_CONCURRENCY` (article body fetches run serially
+    inside each worker, so a worker holds at most one).
 
-    Never raises (R5): a worker that somehow errors, or a handle still running
-    past the batch deadline, is captured as an ``AccountResult.error`` so one bad
-    or hung handle can't abort or stall the batch.
+    Never raises (R5): a worker that somehow errors — including a misbehaving
+    backend that raises instead of returning an error result — or a handle still
+    running past the batch deadline, is captured as an ``AccountResult.error`` so
+    one bad or hung handle can't abort or stall the batch.
     """
     workers = max(1, min(MAX_FETCH_CONCURRENCY, len(handles)))
     batch_deadline = timeout + BATCH_DEADLINE_SLACK
@@ -737,7 +857,7 @@ def _fetch_accounts_concurrent(
     try:
         future_to_index = {
             pool.submit(
-                fetch_handle, handle, count, env, timeout=timeout, twitter_exe=twitter_exe
+                backend.fetch_handle, handle, count, env, timeout=timeout, twitter_exe=twitter_exe
             ): i
             for i, handle in enumerate(handles)
         }
@@ -766,24 +886,37 @@ def _fetch_accounts_concurrent(
     return results
 
 
-def fetch_accounts(handles: Iterable[str], count: int, timeout: int = 60) -> List[AccountResult]:
+def fetch_accounts(
+    handles: Iterable[str],
+    count: int,
+    timeout: int = 60,
+    backend: Optional[XFetchBackend] = None,
+) -> List[AccountResult]:
     """Fetch recent original posts for several handles, sharing one auth + env.
 
-    Loads cookies once (raising :class:`XBoardError` if absent), resolves the
-    ``twitter`` binary once, runs a single auth pre-flight (raising
-    :class:`XBoardError` on a definitively expired session), then fetches the
-    handles through a bounded-concurrent fan-out (:func:`_fetch_accounts_concurrent`).
-    Results stay in input order. Per-handle failures are captured on each
-    :class:`AccountResult`; only whole-run preconditions (cookies, auth) raise.
+    Resolves the fetch backend once (an explicit ``backend`` wins, else the
+    config-selected one via :func:`get_backend`; default
+    :class:`TwitterCliBackend`), loads cookies once (raising :class:`XBoardError`
+    if absent), resolves the ``twitter`` binary once, runs a single backend auth
+    pre-flight (raising :class:`XBoardError` on a definitively expired session),
+    then fetches the handles through a bounded-concurrent fan-out
+    (:func:`_fetch_accounts_concurrent`). Results stay in input order. Per-handle
+    failures are captured on each :class:`AccountResult`; only whole-run
+    preconditions (cookies, auth) raise.
+
+    The cookie/env/binary preconditions are twitter-cli's; they remain here because
+    that is the only backend that ships today. A future non-cookie backend would
+    move them behind the seam.
     """
+    backend = backend if backend is not None else get_backend()
     handles = list(handles)
     auth_token, ct0 = load_cookies()
     env = build_subprocess_env(auth_token, ct0)
     twitter_exe = resolve_twitter_exe()
-    _preflight_auth(env, twitter_exe)
+    backend.preflight(env, twitter_exe)
     if not handles:
         return []
-    return _fetch_accounts_concurrent(handles, count, env, twitter_exe, timeout)
+    return _fetch_accounts_concurrent(handles, count, env, twitter_exe, timeout, backend)
 
 
 # ── Serialization (stable JSON schema owned by this project) ──────────────────
