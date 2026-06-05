@@ -38,6 +38,17 @@ from urllib.parse import quote as _urlquote
 
 from loguru import logger
 
+# Optional drift-validation backend (U2). ``pydantic`` is an *optional* extra
+# (``pip install agent-reach[validation]``); when it is absent we fall back to a
+# dependency-free shape fingerprint. Either way, a populated-but-malformed
+# upstream payload becomes a loud per-handle error instead of a silent empty list.
+try:
+    import pydantic as _pydantic  # noqa: F401  (presence probe only)
+
+    _HAS_PYDANTIC = True
+except ImportError:  # pragma: no cover - exercised via the no-pydantic test path
+    _HAS_PYDANTIC = False
+
 # Defaults live under ~/.agent-reach/ so the git clone stays clean.
 DEFAULT_FOLLOW_FILE = Path.home() / ".agent-reach" / "follow.txt"
 # Repo-relative pointer shown in error messages (not used to read at runtime).
@@ -471,6 +482,96 @@ def fetch_article_text(
     return body
 
 
+# ── Upstream drift detection (U2) ─────────────────────────────────────────────
+#
+# twitter-cli talks to X's *internal* GraphQL API, which can change shape without
+# notice. When it does, the items in the payload stop carrying the identity fields
+# the normalizer reads (id + text) — every post would silently normalize to an
+# empty husk, indistinguishable from a genuinely empty account. Drift detection
+# turns that silent degradation into a loud, truthful per-handle error so a stale
+# mapping is discoverable instead of returning plausible-looking junk.
+
+_DRIFT_ERROR = (
+    "X data shape changed — twitter-cli output no longer matches the expected "
+    "schema. Upstream may have updated; run `agent-reach doctor` to confirm."
+)
+
+# Lazily-built pydantic model (only when the optional extra is installed).
+_UPSTREAM_MODEL: Any = None
+
+
+def _looks_like_tweet(item: Any) -> bool:
+    """Cheap, dependency-free fingerprint: does this item carry the identity keys
+    the normalizer actually reads — an id and a text field, under either naming?"""
+    if not isinstance(item, dict):
+        return False
+    has_id = "id" in item or "id_str" in item
+    has_text = "text" in item or "full_text" in item
+    return has_id and has_text
+
+
+def _drift_message(bad: int, total: int) -> Optional[str]:
+    """Flag drift only when a strict majority of a *populated* payload is
+    unrecognizable, so the odd promo/pinned non-tweet entry can't trip a false
+    alarm on an otherwise-healthy account. Returns ``None`` when not drift."""
+    if total == 0 or bad * 2 <= total:
+        return None
+    return f"{bad}/{total} items did not match the expected tweet shape"
+
+
+def _drift_reason_fingerprint(items: List[Any]) -> Optional[str]:
+    """Dependency-free drift check using the :func:`_looks_like_tweet` fingerprint."""
+    bad = sum(1 for item in items if not _looks_like_tweet(item))
+    return _drift_message(bad, len(items))
+
+
+def _upstream_model() -> Any:
+    """Build (once) a lenient pydantic model mirroring the fingerprint contract:
+    an id and a text field must be *present* (under either name); their value
+    types are intentionally unconstrained — drift is about shape, not values."""
+    global _UPSTREAM_MODEL
+    if _UPSTREAM_MODEL is None:
+        from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+        class _UpstreamTweet(BaseModel):
+            model_config = ConfigDict(extra="allow")
+            id: object = Field(validation_alias=AliasChoices("id", "id_str"))
+            text: object = Field(validation_alias=AliasChoices("text", "full_text"))
+
+        _UPSTREAM_MODEL = _UpstreamTweet
+    return _UPSTREAM_MODEL
+
+
+def _drift_reason_pydantic(items: List[Any]) -> Optional[str]:
+    """pydantic-backed drift check (optional ``[validation]`` extra). Semantically
+    identical to the fingerprint — same majority rule, same required keys."""
+    import pydantic
+
+    model = _upstream_model()
+    bad = 0
+    for item in items:
+        try:
+            model.model_validate(item)
+        except pydantic.ValidationError:
+            bad += 1
+    return _drift_message(bad, len(items))
+
+
+def _detect_drift(items: List[Any]) -> Optional[str]:
+    """Return a short drift description for a *populated* payload whose items don't
+    look like tweets, else ``None``. Uses pydantic when the optional
+    ``[validation]`` extra is installed, otherwise the dependency-free fingerprint.
+
+    An empty payload is **not** drift — a genuinely empty/protected account is
+    handled by the caller's truthful empty-result message.
+    """
+    if not items:
+        return None
+    if _HAS_PYDANTIC:
+        return _drift_reason_pydantic(items)
+    return _drift_reason_fingerprint(items)
+
+
 def fetch_handle(
     handle: str,
     count: int,
@@ -531,6 +632,14 @@ def fetch_handle(
             "No posts returned (the account may be empty, protected, or suspended).",
             0,
         )
+
+    # A populated-but-unrecognizable payload means twitter-cli's output shape
+    # drifted from what the normalizer expects — surface it loudly rather than
+    # returning empty husks. (No secrets in the log: only the count/handle.)
+    drift = _detect_drift(items)
+    if drift is not None:
+        logger.warning("Upstream X payload shape drift for @{}: {}", handle, _short(drift))
+        return AccountResult(handle, fallback_name, [], _DRIFT_ERROR, 0)
 
     display_name = extract_display_name(items, handle)
     originals = filter_original_posts(items)

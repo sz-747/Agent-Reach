@@ -310,3 +310,83 @@ class TestFetchHandleArticles:
         assert res.error is None  # the post still comes through
         assert res.posts[0].article_title == "Title Only"
         assert res.posts[0].article_text == ""  # body just empty
+
+
+# ── U2: upstream payload drift detection ──────────────────────────────────────
+
+
+class TestDriftDetection:
+    # ── pure helpers: dependency-free fingerprint path ──
+    def test_valid_items_are_not_drift_fingerprint(self):
+        items = [_tweet(tid="1"), _tweet(tid="2")]
+        assert x_fetch._drift_reason_fingerprint(items) is None
+
+    def test_alternate_keys_pass_fingerprint(self):
+        # raw x.com naming (id_str / full_text) must still be recognized as tweets
+        items = [{"id_str": "1", "full_text": "hi"}, {"id_str": "2", "full_text": "yo"}]
+        assert x_fetch._drift_reason_fingerprint(items) is None
+
+    def test_all_malformed_is_drift_fingerprint(self):
+        items = [{"foo": "bar"}, {"baz": 1}, "not-a-dict"]
+        assert x_fetch._drift_reason_fingerprint(items) is not None
+
+    def test_single_odd_entry_is_not_drift(self):
+        # one weird entry among healthy tweets must not raise a false alarm
+        items = [_tweet(tid="1"), _tweet(tid="2"), {"promo": True}]
+        assert x_fetch._drift_reason_fingerprint(items) is None
+
+    def test_strict_majority_required_for_drift(self):
+        # exactly half malformed is NOT a strict majority → not drift
+        items = [_tweet(tid="1"), _tweet(tid="2"), {"x": 1}, {"y": 2}]
+        assert x_fetch._drift_reason_fingerprint(items) is None
+        # one more bad tips it over the majority line → drift
+        items.append({"z": 3})
+        assert x_fetch._drift_reason_fingerprint(items) is not None
+
+    def test_empty_payload_is_not_drift(self):
+        assert x_fetch._detect_drift([]) is None
+
+    # ── pydantic path (optional [validation] extra) ──
+    def test_pydantic_path_matches_fingerprint_semantics(self):
+        pytest.importorskip("pydantic")
+        bad = [{"foo": "bar"}, {"baz": 1}]
+        assert x_fetch._drift_reason_pydantic(bad) is not None
+        good = [_tweet(tid="1"), {"id_str": "2", "full_text": "y"}]
+        assert x_fetch._drift_reason_pydantic(good) is None
+
+    # ── integration through fetch_handle (forced fingerprint path) ──
+    def test_empty_account_stays_truthful_not_drift(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "_HAS_PYDANTIC", False)
+        proc = _FakeProc(stdout=json.dumps(_envelope([])))
+        monkeypatch.setattr(x_fetch.subprocess, "run", lambda *a, **k: proc)
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        assert res.posts == []
+        assert "shape changed" not in (res.error or "")
+        assert "empty" in (res.error or "").lower()
+
+    def test_drifted_payload_sets_loud_error(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "_HAS_PYDANTIC", False)
+        mangled = {"ok": True, "schema_version": "1", "data": [{"weird": 1}, {"also": 2}]}
+        monkeypatch.setattr(x_fetch.subprocess, "run",
+                            lambda *a, **k: _FakeProc(stdout=json.dumps(mangled)))
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        assert res.posts == []
+        assert res.error is not None
+        assert "shape changed" in res.error.lower()
+
+    def test_valid_payload_still_normalizes(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "_HAS_PYDANTIC", False)
+        proc = _FakeProc(stdout=json.dumps(_envelope([_tweet(tid="9", text="hi")])))
+        monkeypatch.setattr(x_fetch.subprocess, "run", lambda *a, **k: proc)
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        assert res.error is None
+        assert res.posts[0].id == "9"
+
+    def test_drift_error_leaks_no_credentials(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "_HAS_PYDANTIC", False)
+        mangled = {"ok": True, "data": [{"weird": 1}, {"x": 2}]}
+        monkeypatch.setattr(x_fetch.subprocess, "run",
+                            lambda *a, **k: _FakeProc(stdout=json.dumps(mangled)))
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        err = res.error or ""
+        assert "auth_token" not in err and "ct0" not in err
