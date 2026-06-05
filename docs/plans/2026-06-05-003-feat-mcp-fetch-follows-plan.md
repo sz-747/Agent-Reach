@@ -1,7 +1,7 @@
 ---
 title: "feat: MCP fetch_follows tool for reading X posts"
 type: feat
-status: active
+status: completed
 date: 2026-06-05
 ---
 
