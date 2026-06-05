@@ -60,6 +60,11 @@ gh search repos "query" --sort stars --limit 10
 # Twitter search
 twitter search "query" --limit 10
 
+# X follow-list digest — original posts only (no replies/reposts), via Agent-Reach's own MCP server
+# Needs: pip install agent-reach[mcp] + X cookies configured. Omit handles to use ~/.agent-reach/follow.txt.
+# Details: references/social.md
+mcporter call 'agent-reach.fetch_follows(handles: ["sama"], count: 10)'
+
 # YouTube/Bilibili subtitles
 yt-dlp --write-sub --skip-download -o "/tmp/%(id)s" "URL"
 

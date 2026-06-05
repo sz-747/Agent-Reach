@@ -50,6 +50,42 @@ bird user-tweets @username -n 20           # user timeline
 bird thread URL_OR_ID                      # full thread
 ```
 
+### Follow-list digest — original posts only (Agent-Reach's own MCP server)
+
+When you want a clean digest of **original** posts (no replies/reposts) across a
+curated set of accounts, call Agent-Reach's own MCP tools instead of paging raw
+timelines. (Use `bird user-tweets` when you want one account's full raw timeline.)
+
+Register once, then the tools are callable:
+
+```bash
+pip install agent-reach[mcp]
+claude mcp add agent-reach -- python -m agent_reach.integrations.mcp_server
+# …or add to mcporter.json:
+#   "agent-reach": { "command": "python", "args": ["-m", "agent_reach.integrations.mcp_server"] }
+```
+
+Needs X cookies configured (`agent-reach configure`) and the twitter CLI on PATH — verify with `agent-reach doctor`.
+
+```bash
+# fetch_follows(handles?: string[], count?: int = 10) — omit handles to use ~/.agent-reach/follow.txt
+mcporter call 'agent-reach.fetch_follows(handles: ["sama", "OpenAI"], count: 10)'
+mcporter call 'agent-reach.fetch_follows()'                       # uses the saved follow-list
+# fetch_user_posts(handle: string, count?: int = 10)
+mcporter call 'agent-reach.fetch_user_posts(handle: "sama", count: 5)'
+```
+
+Returns a stable JSON shape you can rely on (mapped from the CLI, so upstream changes don't break you):
+
+```json
+{ "ok": true, "count": 1, "accounts": [
+  { "handle": "sama", "display_name": "Sam Altman", "fetched_count": 1, "error": null,
+    "posts": [ { "id": "…", "handle": "sama", "text": "…", "created_at": "2026-06-05T10:00:00+00:00",
+                 "url": "https://x.com/sama/status/…", "likes": 1234, "retweets": 56 } ] } ] }
+```
+
+> A per-handle failure sets that account's `error` and leaves siblings intact — one bad handle never aborts the batch. A setup failure (no cookies; empty/missing follow-list) returns `{"ok": false, "error": "…"}` rather than crashing. `count` is capped at **50** (default **10**) — results land in your context window, so keep it small.
+
 ## YouTube (yt-dlp)
 
 ```bash

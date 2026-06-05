@@ -122,6 +122,82 @@ twitter likes
 >
 > **Output format**: We recommend using `--yaml` or `--json` for structured output, which is friendlier for AI agents.
 
+### Follow-list digest via Agent-Reach's own MCP server
+
+Besides the raw `twitter-cli` commands above, Agent-Reach ships its **own** MCP
+server with two read-only tools that return a curated follow-list's recent
+**original** posts (replies and reposts/retweets excluded) as a stable JSON shape
+the project owns. Reach for these when you want a clean cross-account digest;
+reach for `twitter user-posts` when you want one account's full raw timeline.
+
+**Register the server once** (on the consuming agent's machine):
+
+```bash
+pip install agent-reach[mcp]
+
+# Claude Code:
+claude mcp add agent-reach -- python -m agent_reach.integrations.mcp_server
+
+# …or any MCP client that reads JSON config (Claude Desktop, mcporter):
+#   "mcpServers": {
+#     "agent-reach": { "command": "python", "args": ["-m", "agent_reach.integrations.mcp_server"] }
+#   }
+```
+
+Prerequisites: X cookies configured (`agent-reach configure`) and the `twitter`
+CLI resolvable in the server's environment. Run `agent-reach doctor` to confirm.
+
+**Tools** (call them as native MCP tools once registered, or via mcporter):
+
+```bash
+# fetch_follows(handles?: string[], count?: int = 10)
+#   Omit handles to read the saved follow-list at ~/.agent-reach/follow.txt.
+mcporter call 'agent-reach.fetch_follows(handles: ["sama", "OpenAI"], count: 10)'
+mcporter call 'agent-reach.fetch_follows()'
+
+# fetch_user_posts(handle: string, count?: int = 10) — single account
+mcporter call 'agent-reach.fetch_user_posts(handle: "sama", count: 5)'
+```
+
+**Response shape** (original posts only):
+
+```json
+{
+  "ok": true,
+  "count": 1,
+  "accounts": [
+    {
+      "handle": "sama",
+      "display_name": "Sam Altman",
+      "fetched_count": 1,
+      "error": null,
+      "posts": [
+        {
+          "id": "1799…",
+          "handle": "sama",
+          "text": "…",
+          "created_at": "2026-06-05T10:00:00+00:00",
+          "url": "https://x.com/sama/status/1799…",
+          "likes": 1234,
+          "retweets": 56
+        }
+      ]
+    }
+  ]
+}
+```
+
+> - **Partial failure is structured, not fatal**: a handle that fails (rate limit,
+>   suspended, etc.) gets a non-null `error` on its account; siblings still return
+>   their posts and the overall call stays `"ok": true`.
+> - **Setup failure** (no cookies; `handles` omitted and the follow-list is
+>   missing/empty) returns `{"ok": false, "error": "…"}` — an actionable message,
+>   never a tool crash.
+> - **`count` is clamped to `[1, 50]`** (default `10`). Every post lands in your
+>   context window, so prefer small counts; asking for more is clamped, not honored.
+> - **Credentials never appear in tool output** — cookies are read from
+>   `~/.agent-reach/config.yaml` and injected only into the subprocess environment.
+
 ## Weibo / Weibo
 
 ```bash
