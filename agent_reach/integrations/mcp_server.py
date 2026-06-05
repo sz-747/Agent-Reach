@@ -14,14 +14,131 @@ import sys
 
 from agent_reach.config import Config
 from agent_reach.core import AgentReach
+from agent_reach.x_fetch import (
+    DEFAULT_FETCH_COUNT,
+    DEFAULT_FOLLOW_FILE,
+    MAX_FETCH_COUNT,
+    XBoardError,
+    account_result_to_dict,
+    clamp_count,
+    fetch_accounts,
+    resolve_handles,
+)
 
 try:
     from mcp.server import Server
     from mcp.server.stdio import stdio_server
-    from mcp.types import Tool, TextContent
+    from mcp.types import TextContent, Tool
     HAS_MCP = True
 except ImportError:
     HAS_MCP = False
+
+
+def _run_fetch_follows(arguments: dict) -> dict:
+    """Fetch recent original posts for a follow-list (or an ad-hoc handle list).
+
+    Returns a stable envelope: ``{"ok": True, "count": N, "accounts": [...]}`` on
+    success, or ``{"ok": False, "error": "..."}`` for a setup failure (no cookies,
+    or no handles and an empty/missing follow-list). Per-handle failures are
+    carried inside each account, not raised.
+    """
+    count = clamp_count(arguments.get("count"))
+    try:
+        handles = resolve_handles(arguments.get("handles"), DEFAULT_FOLLOW_FILE)
+    except XBoardError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not handles:
+        return {
+            "ok": False,
+            "error": (
+                "No handles given and the follow-list is empty. Pass 'handles', "
+                f"or add one @handle per line to {DEFAULT_FOLLOW_FILE}."
+            ),
+        }
+    try:
+        accounts = fetch_accounts(handles, count)
+    except XBoardError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "count": len(accounts),
+        "accounts": [account_result_to_dict(a) for a in accounts],
+    }
+
+
+def _run_fetch_user_posts(arguments: dict) -> dict:
+    """Fetch recent original posts for a single handle.
+
+    Returns ``{"ok": True, "account": {...}}`` or ``{"ok": False, "error": ...}``.
+    """
+    handle = (arguments.get("handle") or "").strip().lstrip("@").strip()
+    if not handle:
+        return {"ok": False, "error": "A 'handle' is required."}
+    count = clamp_count(arguments.get("count"))
+    try:
+        accounts = fetch_accounts([handle], count)
+    except XBoardError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "account": account_result_to_dict(accounts[0])}
+
+
+def build_tool_list():
+    """Build the MCP Tool list. Requires ``mcp`` to be installed (uses ``Tool``)."""
+    return [
+        Tool(name="get_status",
+             description="Get Agent Reach status: which channels are installed and active.",
+             inputSchema={"type": "object", "properties": {}}),
+        Tool(
+            name="fetch_follows",
+            description=(
+                "Fetch recent original X (Twitter) posts for a follow-list. "
+                "Pass 'handles' to fetch specific accounts, or omit it to use the "
+                f"saved follow-list at {DEFAULT_FOLLOW_FILE}. Returns original "
+                "posts only (no replies/reposts) as JSON. Results land in your "
+                f"context, so keep 'count' small (default {DEFAULT_FETCH_COUNT}, "
+                f"max {MAX_FETCH_COUNT})."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "handles": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "X handles (with or without @). Omit to use the saved follow-list.",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": f"Posts per account (default {DEFAULT_FETCH_COUNT}, max {MAX_FETCH_COUNT}).",
+                        "minimum": 1,
+                        "maximum": MAX_FETCH_COUNT,
+                    },
+                },
+            },
+        ),
+        Tool(
+            name="fetch_user_posts",
+            description=(
+                "Fetch recent original X (Twitter) posts for a single handle. "
+                "Returns original posts only (no replies/reposts) as JSON."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "X handle (with or without @).",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": f"Posts to fetch (default {DEFAULT_FETCH_COUNT}, max {MAX_FETCH_COUNT}).",
+                        "minimum": 1,
+                        "maximum": MAX_FETCH_COUNT,
+                    },
+                },
+                "required": ["handle"],
+            },
+        ),
+    ]
 
 
 def create_server():
@@ -35,17 +152,20 @@ def create_server():
 
     @server.list_tools()
     async def list_tools():
-        return [
-            Tool(name="get_status",
-                 description="Get Agent Reach status: which channels are installed and active.",
-                 inputSchema={"type": "object", "properties": {}}),
-        ]
+        return build_tool_list()
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
         try:
+            arguments = arguments or {}
             if name == "get_status":
                 result = eyes.doctor_report()
+            elif name == "fetch_follows":
+                # twitter-cli runs as a blocking subprocess; keep the stdio loop
+                # responsive by running the fetch off the event loop.
+                result = await asyncio.to_thread(_run_fetch_follows, arguments)
+            elif name == "fetch_user_posts":
+                result = await asyncio.to_thread(_run_fetch_user_posts, arguments)
             else:
                 result = f"Unknown tool: {name}"
 

@@ -38,6 +38,12 @@ DEFAULT_FOLLOW_FILE = Path.home() / ".agent-reach" / "follow.txt"
 # Repo-relative pointer shown in error messages (not used to read at runtime).
 SAMPLE_FOLLOW_FILE = "scripts/follow.sample.txt"
 
+# Per-call post count: default and hard ceiling. The ceiling bounds how much an
+# MCP response injects into a consuming agent's context window (a context-bomb
+# guard); callers may ask for fewer.
+DEFAULT_FETCH_COUNT = 10
+MAX_FETCH_COUNT = 50
+
 
 class XBoardError(Exception):
     """A setup/precondition failure (missing cookies or follow-list).
@@ -416,3 +422,48 @@ def fetch_accounts(handles: Iterable[str], count: int, timeout: int = 60) -> Lis
         fetch_handle(handle, count, env, timeout=timeout, twitter_exe=twitter_exe)
         for handle in handles
     ]
+
+
+# ── Serialization (stable JSON schema owned by this project) ──────────────────
+
+
+def clamp_count(count: Any, default: int = DEFAULT_FETCH_COUNT) -> int:
+    """Clamp a requested post count to ``[1, MAX_FETCH_COUNT]``.
+
+    Tolerates ``None`` and non-numeric input (falls back to ``default``).
+    """
+    n = _to_int(count, default)
+    if n < 1:
+        return 1
+    if n > MAX_FETCH_COUNT:
+        return MAX_FETCH_COUNT
+    return n
+
+
+def post_to_dict(post: Post) -> dict:
+    """Serialize a :class:`Post` to the stable schema consumers depend on.
+
+    Core fields ``id``/``handle``/``text``/``created_at``/``url`` insulate
+    consumers from twitter-cli's shape; ``likes``/``retweets`` are included since
+    they are already normalized.
+    """
+    return {
+        "id": post.id,
+        "handle": post.handle,
+        "text": post.text,
+        "created_at": post.created_at,
+        "url": post.permalink,
+        "likes": post.likes,
+        "retweets": post.retweets,
+    }
+
+
+def account_result_to_dict(result: AccountResult) -> dict:
+    """Serialize an :class:`AccountResult`, carrying its per-handle error marker."""
+    return {
+        "handle": result.handle,
+        "display_name": result.display_name,
+        "fetched_count": result.fetched_count,
+        "error": result.error,
+        "posts": [post_to_dict(p) for p in result.posts],
+    }
