@@ -49,6 +49,10 @@ SAMPLE_FOLLOW_FILE = "scripts/follow.sample.txt"
 DEFAULT_FETCH_COUNT = 10
 MAX_FETCH_COUNT = 50
 
+# Auth pre-flight (U3): how long the single ``twitter status`` probe may take
+# before it is treated as inconclusive (and the batch proceeds anyway).
+PREFLIGHT_TIMEOUT = 15
+
 
 class XBoardError(Exception):
     """A setup/precondition failure (missing cookies or follow-list).
@@ -544,16 +548,59 @@ def fetch_handle(
     return AccountResult(handle, display_name, posts, None, len(posts))
 
 
+def _preflight_auth(
+    env: dict,
+    twitter_exe: Optional[str],
+    timeout: int = PREFLIGHT_TIMEOUT,
+) -> None:
+    """Fail fast on an expired/missing X session before fanning out (U3).
+
+    Runs ``twitter status`` once with the same cookie env the fetch will use. A
+    *definitive* ``not_authenticated`` raises :class:`XBoardError` — a whole-run
+    precondition, like missing cookies — so an expired session produces one clear
+    message instead of N identical per-handle failures.
+
+    Every other outcome **fails open** (returns silently so the batch proceeds):
+    a missing binary (handled per-handle by :func:`fetch_handle`), a timeout, a
+    transient error, or any output that isn't an explicit ``not_authenticated``.
+    A flaky status probe must never mask an otherwise-working fetch.
+
+    The ``not_authenticated`` / ``ok: true`` status-string contract mirrors the
+    canonical parser in ``agent_reach/channels/twitter.py::_check_twitter_cli``.
+    """
+    if not twitter_exe:
+        return
+    try:
+        proc = subprocess.run(
+            [twitter_exe, "status"], capture_output=True,
+            encoding="utf-8", errors="replace", env=env, timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.debug("Auth pre-flight could not run ({}); proceeding.", exc)
+        return
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if "not_authenticated" in output:
+        raise XBoardError(
+            "X session is not authenticated — your cookies are missing or expired.\n"
+            '  Fix: agent-reach configure twitter-cookies "auth_token=...; ct0=..."\n'
+            "  Export a fresh header string from a dedicated/burner X account via Cookie-Editor."
+        )
+    # "ok: true" or any unrecognized output → proceed (fail-open).
+
+
 def fetch_accounts(handles: Iterable[str], count: int, timeout: int = 60) -> List[AccountResult]:
     """Fetch recent original posts for several handles, sharing one auth + env.
 
     Loads cookies once (raising :class:`XBoardError` if absent), resolves the
-    ``twitter`` binary once, then fetches each handle. Per-handle failures are
-    captured on each :class:`AccountResult`; only the cookie precondition raises.
+    ``twitter`` binary once, runs a single auth pre-flight (raising
+    :class:`XBoardError` on a definitively expired session), then fetches each
+    handle. Per-handle failures are captured on each :class:`AccountResult`; only
+    whole-run preconditions (cookies, auth) raise.
     """
     auth_token, ct0 = load_cookies()
     env = build_subprocess_env(auth_token, ct0)
     twitter_exe = resolve_twitter_exe()
+    _preflight_auth(env, twitter_exe)
     return [
         fetch_handle(handle, count, env, timeout=timeout, twitter_exe=twitter_exe)
         for handle in handles

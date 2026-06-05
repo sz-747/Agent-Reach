@@ -132,6 +132,7 @@ class TestFetchAccounts:
     def test_loads_cookies_once_and_fetches_each_handle(self, monkeypatch):
         monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
         monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+        monkeypatch.setattr(x_fetch, "_preflight_auth", lambda *a, **k: None)
         seen = []
 
         def fake_fetch(handle, count, env, timeout=60, twitter_exe=None):
@@ -140,8 +141,10 @@ class TestFetchAccounts:
 
         monkeypatch.setattr(x_fetch, "fetch_handle", fake_fetch)
         results = fetch_accounts(["a", "b"], 7)
+        # Results stay in input order (the public contract); the fetch *order* is
+        # no longer deterministic once U1 runs handles concurrently.
         assert [r.handle for r in results] == ["a", "b"]
-        assert [s[0] for s in seen] == ["a", "b"]
+        assert sorted(s[0] for s in seen) == ["a", "b"]
         assert all(s[1] == 7 for s in seen)               # count threaded through
         assert all(s[2] == "auth" for s in seen)          # cookies in env
         assert all(s[3] == "twitter" for s in seen)       # exe resolved once
@@ -159,6 +162,8 @@ class TestFetchAccounts:
         monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
 
         def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":  # the U3 auth pre-flight
+                return _FakeProc(stdout="ok: true")
             handle = cmd[2]
             if handle == "bad":
                 return _FakeProc(stdout="", stderr="boom", returncode=1)
@@ -171,6 +176,87 @@ class TestFetchAccounts:
         assert by_handle["good"].fetched_count == 1
         assert by_handle["bad"].error is not None
         assert by_handle["bad"].posts == []
+
+
+# ── U3: auth pre-flight (_preflight_auth) ────────────────────────────────────
+
+
+class TestAuthPreflight:
+    def test_authenticated_proceeds_to_fanout(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+        fetched = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":
+                return _FakeProc(stdout="ok: true")
+            fetched.append(cmd[2])
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet(screen=cmd[2])])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        results = fetch_accounts(["a", "b"], 5)
+        assert fetched == ["a", "b"] or sorted(fetched) == ["a", "b"]
+        assert all(r.error is None for r in results)
+
+    def test_expired_session_raises_and_skips_fanout(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+        fetched = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":
+                return _FakeProc(stdout="status: not_authenticated", returncode=0)
+            fetched.append(cmd[2])  # must never be reached
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet()])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        with pytest.raises(XBoardError) as exc:
+            fetch_accounts(["a", "b"], 5)
+        msg = str(exc.value).lower()
+        assert "authenticated" in msg or "cookies" in msg
+        assert "configure" in msg
+        assert fetched == []  # the fan-out was never attempted
+
+    def test_inconclusive_status_fails_open(self, monkeypatch):
+        # A status probe that raises/times out must not block a working fetch.
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":
+                raise x_fetch.subprocess.TimeoutExpired(cmd="twitter", timeout=15)
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet(screen=cmd[2])])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        results = fetch_accounts(["a"], 5)
+        assert results[0].error is None
+        assert results[0].posts
+
+    def test_unknown_status_output_fails_open(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":
+                return _FakeProc(stdout="some unrelated banner", returncode=0)
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet(screen=cmd[2])])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        results = fetch_accounts(["a"], 5)
+        assert results[0].error is None
+
+    def test_no_exe_skips_preflight(self, monkeypatch):
+        # Missing binary is a per-handle concern; pre-flight must not raise on it.
+        ran = {"status": False}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":
+                ran["status"] = True
+            return _FakeProc(stdout="ok: true")
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        x_fetch._preflight_auth({}, None)  # no exe → returns without running status
+        assert ran["status"] is False
 
 
 # ── parse_follow_list via the package path ───────────────────────────────────
