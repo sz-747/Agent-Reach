@@ -14,14 +14,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_reach import x_fetch
-from agent_reach.x_fetch import AccountResult, Post, XBoardError, XFetchBackend
 from agent_reach.x_backends import twscrape_backend as tb
 from agent_reach.x_backends.twscrape_backend import (
     TwscrapeBackend,
     filter_original_tweets,
     tweet_to_post,
 )
-
+from agent_reach.x_fetch import Post, XBoardError, XFetchBackend
 
 # ── fake twscrape module ──────────────────────────────────────────────────────
 
@@ -48,7 +47,7 @@ def make_tweet(
 
 def build_fake_module(
     tweets=(), user_id="999", tweets_raises=None, user_raises=None,
-    user_returns_none=False, tweet_sleep=0,
+    user_returns_none=False, tweet_sleep=0, add_account_raises=None,
 ):
     """Create a stand-in ``twscrape`` module with controllable behavior."""
     mod = types.ModuleType("twscrape")
@@ -58,6 +57,8 @@ def build_fake_module(
     class FakePool:
         async def add_account(self, *args, cookies=None, **kwargs):
             added.append((args, cookies))
+            if add_account_raises is not None:
+                raise add_account_raises
 
     class FakeAPI:
         def __init__(self, db_path=None, raise_when_no_account=False, **kwargs):
@@ -223,6 +224,27 @@ class TestFetchHandle:
         res = backend.fetch_handle("a", 5, {}, twitter_exe=None)
         assert res.error is not None
         assert res.posts == []
+
+    def test_seed_failure_is_captured_not_raised(self, tmp_path, quiet_cookies):
+        # A non-duplicate add_account failure (rejected cookies, locked DB) is an
+        # account-setup error — it must be captured per-handle (R5), never raised
+        # raw out of fetch_handle.
+        module = build_fake_module(add_account_raises=RuntimeError("seed boom"))
+        backend = _backend(tmp_path, module)
+        res = backend.fetch_handle("a", 5, {}, twitter_exe=None)  # must not raise
+        assert res.posts == []
+        assert res.error is not None
+        assert "account setup failed" in res.error.lower()
+
+    def test_seed_failure_does_not_leak_cookies(self, tmp_path, quiet_cookies):
+        # twscrape's "invalid cookies" errors can echo the cookies= argument; the
+        # captured error must never carry auth_token/ct0 values (R8).
+        leaky = RuntimeError("invalid cookies: auth_token=AUTHTOK; ct0=CT0TOK")
+        module = build_fake_module(add_account_raises=leaky)
+        backend = _backend(tmp_path, module)
+        res = backend.fetch_handle("a", 5, {}, twitter_exe=None)
+        assert res.error is not None
+        assert "AUTHTOK" not in repr(res) and "CT0TOK" not in repr(res)
 
 
 # ── opt-in fence + registration ───────────────────────────────────────────────

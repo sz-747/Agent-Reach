@@ -144,7 +144,12 @@ class XCache:
             raise
 
         with self._lock:
-            for (i, _, inflight, key), res in zip(leaders, fetched):
+            # Index defensively rather than zip(): a fetch_misses that returns
+            # fewer results than handles must not silently drop trailing leaders —
+            # that would strand any coalesced waiter (event never set) and leak the
+            # key in _inflight forever. Short results fall back to None.
+            for idx, (i, _, inflight, key) in enumerate(leaders):
+                res = fetched[idx] if idx < len(fetched) else None
                 results[i] = res
                 inflight.result = res
                 if res is not None and getattr(res, "error", None) is None:

@@ -217,7 +217,10 @@ class TwscrapeBackend:
                 Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
                 self._api = self._twscrape.API(self._db_path, raise_when_no_account=True)
             if not self._seeded:
-                asyncio.run(self._seed())
+                # Bound the seed like the rest of the backend — an add_account that
+                # blocks on I/O would otherwise stall every worker waiting on
+                # ``self._lock`` until the batch deadline (no inner timeout here).
+                asyncio.run(asyncio.wait_for(self._seed(), timeout=PREFLIGHT_TIMEOUT))
                 self._seeded = True
             return self._api
 
@@ -229,10 +232,14 @@ class TwscrapeBackend:
             await self._api.pool.add_account(
                 "agent_reach", "x", "agent_reach@local", "x", cookies=cookies
             )
-        except Exception as exc:  # noqa: BLE001 - re-raise unless it's a benign dup
+        except Exception as exc:  # noqa: BLE001 - benign dup vs. sanitized failure
             if "exist" in str(exc).lower():
                 return  # account already seeded in a prior run — fine
-            raise
+            # twscrape's "invalid cookies" errors can echo the cookies= argument,
+            # so never re-raise the raw exception — that would leak auth_token/ct0
+            # into the captured AccountResult.error (R8). Raise a credential-free
+            # error instead; ``from None`` also drops the leaky __context__ chain.
+            raise RuntimeError("twscrape: failed to register account from cookies.") from None
 
     # -- XFetchBackend Protocol --
 
@@ -246,7 +253,18 @@ class TwscrapeBackend:
     ) -> AccountResult:
         """Fetch one handle's recent original posts via twscrape (never raises, R5)."""
         fallback = "@" + handle
-        api = self._ensure_api()  # XBoardError (no cookies) is a whole-run precondition
+        try:
+            # Only a definitive missing-cookie XBoardError is a whole-run
+            # precondition allowed to propagate; any other setup failure (rejected
+            # cookies, locked DB, seed timeout) is captured per-handle, never raised
+            # raw out of fetch_handle (R5) and already sanitized of credentials (R8).
+            api = self._ensure_api()
+        except XBoardError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - R5: setup failure is per-handle
+            return AccountResult(
+                handle, fallback, [], f"twscrape account setup failed: {_short(str(exc))}", 0
+            )
         try:
             return asyncio.run(self._fetch_async(api, handle, count, timeout))
         except asyncio.TimeoutError:

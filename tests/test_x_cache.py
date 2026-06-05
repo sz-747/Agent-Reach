@@ -127,6 +127,20 @@ class TestCachePolicy:
         # "b" was a hit; only a and c fetched the second time.
         assert counter["handles"] == 3
 
+    def test_short_fetch_result_does_not_strand_inflight(self, clock):
+        # A fetch_misses that returns fewer results than handles must not strand
+        # the trailing leaders: their in-flight keys are released and a None fills
+        # the gap, rather than blocking forever / leaking the key.
+        cache = XCache()
+
+        def short_fetch(miss_handles):
+            return [_ok(miss_handles[0])]  # only the first of N handles
+
+        out = cache.get_or_fetch("twitter_cli", ["a", "b", "c"], 5, short_fetch, ttl=300)
+        assert out[0].handle == "a"
+        assert out[1] is None and out[2] is None  # gaps, not a hang
+        assert cache._inflight == {}  # every leader key released
+
     def test_no_credential_leak_in_cached_objects(self, clock):
         cache = XCache()
         counter = {"calls": 0, "handles": 0}
