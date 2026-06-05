@@ -795,9 +795,27 @@ class TwitterCliBackend:
         _preflight_auth(env, twitter_exe, timeout=timeout)
 
 
-# Known backends, keyed by the name used in config (``x_backend``). Only the
-# twitter-cli backend ships today; this dict is the extension point for future ones.
-_BACKENDS = {TwitterCliBackend.name: TwitterCliBackend}
+def _twscrape_backend_factory() -> "XFetchBackend":
+    """Lazily construct the opt-in twscrape backend.
+
+    Imported on demand (not at module load) to avoid a circular import — the
+    backend module imports this module's domain objects — and so the optional
+    ``twscrape`` dependency is only touched when the backend is actually selected.
+    Selecting it without the ``native-x`` extra raises :class:`XBoardError` with a
+    ``pip install agent-reach[native-x]`` hint, surfaced here at resolution time.
+    """
+    from agent_reach.x_backends.twscrape_backend import make_twscrape_backend
+
+    return make_twscrape_backend()
+
+
+# Known backends, keyed by the name used in config (``x_backend``). Each value is a
+# zero-arg factory returning a backend instance. ``twitter_cli`` (the default) is a
+# class; ``twscrape`` is an opt-in factory that lazy-imports its optional dependency.
+_BACKENDS = {
+    TwitterCliBackend.name: TwitterCliBackend,
+    "twscrape": _twscrape_backend_factory,
+}
 
 
 def get_backend(name: Optional[str] = None, config: Any = None) -> XFetchBackend:
