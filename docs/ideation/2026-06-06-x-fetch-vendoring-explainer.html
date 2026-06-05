@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Should we bring the X fetcher in-house? — a plain-language walkthrough</title>
+<style>
+  :root{
+    --ink:#1a2233; --muted:#5b6b82; --line:#e3e8f0; --bg:#f6f8fc;
+    --card:#ffffff; --accent:#3b6ef0; --accent-soft:#eaf1ff;
+    --good:#1f9d6b; --good-soft:#e6f7ef; --warn:#d98324; --warn-soft:#fdf1e3;
+    --bad:#d6455d; --bad-soft:#fcebef; --shadow:0 1px 2px rgba(20,30,60,.05),0 8px 24px rgba(20,30,60,.06);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       color:var(--ink);background:var(--bg);line-height:1.6;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:980px;margin:0 auto;padding:48px 24px 80px}
+  header.hero{margin-bottom:8px}
+  .kicker{font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+  h1{font-size:34px;line-height:1.18;margin:10px 0 14px;letter-spacing:-.02em}
+  .lede{font-size:18px;color:var(--muted);max-width:70ch}
+  h2{font-size:23px;margin:54px 0 6px;letter-spacing:-.01em}
+  h2 .num{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:9px;
+          background:var(--accent);color:#fff;font-size:15px;margin-right:10px;vertical-align:2px}
+  .sub{color:var(--muted);margin:0 0 18px;max-width:72ch}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:var(--shadow);margin:18px 0}
+  .flow{display:flex;align-items:stretch;gap:0;flex-wrap:wrap;justify-content:center;margin:6px 0 2px}
+  .node{background:var(--accent-soft);border:1px solid #cfe0ff;border-radius:12px;padding:12px 14px;min-width:120px;text-align:center;font-weight:600;font-size:14px}
+  .node small{display:block;font-weight:500;color:var(--muted);font-size:12px;margin-top:3px}
+  .node.ext{background:var(--warn-soft);border-color:#f2d6ad}
+  .node.x{background:var(--bad-soft);border-color:#f3c3cd}
+  .node.you{background:var(--good-soft);border-color:#bfe9d4}
+  .arrow{display:flex;align-items:center;color:var(--muted);font-size:22px;padding:0 8px}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;justify-content:center;margin-top:14px;font-size:12.5px;color:var(--muted)}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:1px}
+  .myth{display:grid;grid-template-columns:1fr;gap:14px}
+  @media(min-width:720px){.myth{grid-template-columns:1fr 1fr 1fr}}
+  .mythcard{border:1px solid var(--line);border-radius:14px;padding:18px;background:#fff}
+  .mythcard .x{color:var(--bad);font-weight:700;font-size:13px}
+  .mythcard .check{color:var(--good);font-weight:700;font-size:13px}
+  .mythcard p{margin:6px 0 0;font-size:14.5px}
+  .strike{text-decoration:line-through;color:var(--muted)}
+  .ideas{display:grid;grid-template-columns:1fr;gap:18px}
+  @media(min-width:720px){.ideas{grid-template-columns:1fr 1fr}}
+  .idea{background:#fff;border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:var(--shadow);position:relative;overflow:hidden}
+  .idea h3{margin:14px 0 6px;font-size:18px;letter-spacing:-.01em}
+  .idea .tag{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;
+             color:var(--accent);background:var(--accent-soft);border-radius:999px;padding:3px 10px}
+  .idea p{font-size:14.5px;margin:8px 0}
+  .meter{display:flex;gap:14px;margin-top:14px;font-size:12.5px;color:var(--muted)}
+  .meter b{color:var(--ink)}
+  .pico{font-size:13px;color:var(--muted)}
+  .pro{color:var(--good)} .con{color:var(--warn)}
+  .rec{background:linear-gradient(135deg,#eef4ff,#f3fbf6);border:1px solid #d6e6ff;border-radius:18px;padding:26px;margin-top:26px}
+  .rec h2{margin-top:0}
+  .rec .line{font-size:17px}
+  .pill{display:inline-block;background:#fff;border:1px solid var(--line);border-radius:999px;padding:5px 12px;margin:4px 6px 0 0;font-size:13.5px;font-weight:600}
+  .cut{width:100%;border-collapse:collapse;margin-top:8px;font-size:14px;background:#fff;border-radius:12px;overflow:hidden;border:1px solid var(--line)}
+  .cut th,.cut td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+  .cut th{background:#f0f3f9;font-size:12.5px;letter-spacing:.03em;text-transform:uppercase;color:var(--muted)}
+  .cut tr:last-child td{border-bottom:none}
+  footer{margin-top:50px;color:var(--muted);font-size:13px;text-align:center}
+  svg{display:block;margin:0 auto}
+  .icon{width:46px;height:46px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="kicker">Idea exploration · 6 June 2026</div>
+    <h1>Should we bring the X fetcher in&#8209;house?</h1>
+    <p class="lede">You asked about copying the third&#8209;party <b>twitter&#8209;cli</b> tool into this repo so you can tune it together with your own fetch script. Here's what we found, in plain terms &mdash; including a few things that change the question itself.</p>
+  </header>
+
+  <!-- HOW IT WORKS TODAY -->
+  <h2>How it works today</h2>
+  <p class="sub">Your code never talks to X directly. It hands the job to a small outside program, like ordering through a courier instead of driving to the shop yourself.</p>
+  <div class="card">
+    <div class="flow">
+      <div class="node you">Your app<small>board &amp; AI agent</small></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node">x_fetch.py<small>your fetch script</small></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node ext">twitter&#8209;cli<small>the outside courier</small></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node x">X / Twitter<small>the shop</small></div>
+    </div>
+    <div class="legend">
+      <span><span class="dot" style="background:#bfe9d4"></span>Code you own</span>
+      <span><span class="dot" style="background:#f2d6ad"></span>The third&#8209;party tool</span>
+      <span><span class="dot" style="background:#f3c3cd"></span>X, who you don't control</span>
+    </div>
+  </div>
+
+  <!-- THREE THINGS THAT CHANGE THE QUESTION -->
+  <h2>Three things that change the question</h2>
+  <p class="sub">Before deciding <i>how</i>, three facts reshape <i>what you're even deciding</i>.</p>
+  <div class="myth">
+    <div class="mythcard">
+      <div class="x">You don't need to "reverse&#8209;engineer" it</div>
+      <p>The courier's recipe book is <b>already public and free to copy</b> (Apache&#8209;2.0 licence, plain Python). You can just <b>fork it</b> &mdash; legally lift the actual code in &mdash; as long as you keep a credit note. No detective work needed.</p>
+    </div>
+    <div class="mythcard">
+      <div class="x">"In&#8209;house" doesn't mean "in the same room"</div>
+      <p>You can own the code <b>and still run it as a separate program</b>. That separation is a safety wall: if the fetch crashes or hangs, it can't drag your whole app down with it. Today you get that wall for free.</p>
+    </div>
+    <div class="mythcard">
+      <div class="x">Copying it doesn't remove the real dependency</div>
+      <p>The thing you actually depend on is <b>X itself</b>, not the courier. X changes its locks <b>roughly weekly</b>. Forking the code just means <b>you</b> become the one re&#8209;cutting keys every week instead of someone else.</p>
+    </div>
+  </div>
+
+  <!-- THE 6 IDEAS -->
+  <h2>Six ways forward</h2>
+  <p class="sub">Ranked from the cheapest, highest&#8209;confidence moves to the more ambitious ones. Each tackles a different part of the problem.</p>
+
+  <div class="ideas">
+
+    <!-- 1 -->
+    <div class="idea">
+      <span class="tag">Scope</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><rect x="6" y="6" width="36" height="36" rx="8" stroke="#cfd9ea" stroke-width="2"/><rect x="14" y="14" width="20" height="20" rx="5" fill="#eaf1ff" stroke="#3b6ef0" stroke-width="2"/></svg>
+      <h3>1 · Copy only the part that keeps breaking</h3>
+      <p>Don't fork the whole tool. Of everything it does, only a tiny piece &mdash; the "secret codes" X rotates each week &mdash; actually changes. You only use <b>3 of its features</b> anyway. Bring in just that sliver; rent the rest.</p>
+      <p class="pico"><span class="pro">+ Tiny thing to maintain.</span> <span class="con">&minus; Needs a clean cut from the rest.</span></p>
+      <div class="meter"><span>Confidence <b>82%</b></span><span>Effort <b>Medium</b></span></div>
+    </div>
+
+    <!-- 2 -->
+    <div class="idea">
+      <span class="tag">Upkeep</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><path d="M24 8a16 16 0 1 0 16 16" stroke="#3b6ef0" stroke-width="2.4" fill="none" stroke-linecap="round"/><path d="M40 14v10H30" stroke="#3b6ef0" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h3>2 · Let it re&#8209;cut its own keys</h3>
+      <p>Treat X's weekly lock&#8209;change as a <b>data refresh, not a code rewrite</b>. When it notices a break, it re&#8209;reads X's site for the new codes, checks they work, and rolls back if not. Keep the old courier around as a "is my copy still correct?" spot&#8209;checker.</p>
+      <p class="pico"><span class="pro">+ Survives the weekly churn on its own.</span> <span class="con">&minus; The cleverest, most moving parts.</span></p>
+      <div class="meter"><span>Confidence <b>70%</b></span><span>Effort <b>High</b></span></div>
+    </div>
+
+    <!-- 3 -->
+    <div class="idea">
+      <span class="tag">Swap</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><path d="M10 18h22l-6-6M38 30H16l6 6" stroke="#3b6ef0" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h3>3 · Plug in a better courier instead</h3>
+      <p>You already built a <b>swappable socket</b> for this. A maintained alternative (<b>twscrape</b>) drops straight into it &mdash; same login style, runs inside your app. You get the control you want, and someone else still does the weekly key&#8209;cutting.</p>
+      <p class="pico"><span class="pro">+ Less work; an active community helps.</span> <span class="con">&minus; Still a dependency, just a nicer one.</span></p>
+      <div class="meter"><span>Confidence <b>78%</b></span><span>Effort <b>Medium</b></span></div>
+    </div>
+
+    <!-- 4 -->
+    <div class="idea">
+      <span class="tag">Safety</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><path d="M24 7l14 5v9c0 9-6 15-14 19-8-4-14-10-14-19v-9l14-5z" fill="#e6f7ef" stroke="#1f9d6b" stroke-width="2.2" stroke-linejoin="round"/></svg>
+      <h3>4 · Keep the safety wall</h3>
+      <p>Your <b>recent speed work depends on that separate&#8209;program wall</b> &mdash; it's how a hung fetch gets cleanly abandoned instead of freezing everything. If you move the code "into the same room," you lose that. So: own the code, but still run it behind the wall.</p>
+      <p class="pico"><span class="pro">+ Avoids a hidden step backwards.</span> <span class="con">&minus; Gives up some raw speed gain.</span></p>
+      <div class="meter"><span>Confidence <b>80%</b></span><span>Effort <b>Low</b> (a decision)</span></div>
+    </div>
+
+    <!-- 5 -->
+    <div class="idea">
+      <span class="tag">Identity</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><rect x="8" y="12" width="32" height="24" rx="6" fill="#fdf1e3" stroke="#d98324" stroke-width="2.2"/><path d="M8 20h32" stroke="#d98324" stroke-width="2.2"/><circle cx="14" cy="16" r="1.6" fill="#d98324"/></svg>
+      <h3>5 · Make it an opt&#8209;in, not the default</h3>
+      <p>This repo's whole pitch is "we're glue, not a scraper." Putting a scraper in the core <b>contradicts that and piles the account risk onto you</b>. Instead, ship it as an <b>optional add&#8209;on</b> with the old way as fallback &mdash; and frame it as <i>proof</i> your swappable design works.</p>
+      <p class="pico"><span class="pro">+ Keeps the project's promise honest.</span> <span class="con">&minus; Two paths to test.</span></p>
+      <div class="meter"><span>Confidence <b>76%</b></span><span>Effort <b>Medium</b></span></div>
+    </div>
+
+    <!-- 6 -->
+    <div class="idea">
+      <span class="tag">Quick win</span>
+      <svg class="icon" viewBox="0 0 48 48" fill="none"><rect x="7" y="10" width="34" height="9" rx="3" fill="#eaf1ff" stroke="#3b6ef0" stroke-width="2"/><rect x="7" y="22" width="34" height="9" rx="3" fill="#eaf1ff" stroke="#3b6ef0" stroke-width="2"/><rect x="7" y="34" width="20" height="6" rx="3" fill="#fff" stroke="#3b6ef0" stroke-width="2"/></svg>
+      <h3>6 · Remember what you already fetched</h3>
+      <p>The fastest fetch is the one you skip. A small <b>memory layer</b> in front means repeat requests don't hit X at all. It works no matter which courier you use, it speeds things up now, and <b>fewer live visits = lower risk</b> to your account.</p>
+      <p class="pico"><span class="pro">+ Win now; doesn't depend on any of the above.</span> <span class="con">&minus; Must decide how long to remember.</span></p>
+      <div class="meter"><span>Confidence <b>72%</b></span><span>Effort <b>Medium</b></span></div>
+    </div>
+
+  </div>
+
+  <!-- RECOMMENDATION -->
+  <div class="rec">
+    <h2>The short version</h2>
+    <p class="line">The cheapest version of what you actually want isn't a full rebuild. It's:</p>
+    <div>
+      <span class="pill">Own just the weekly&#8209;breaking sliver</span>
+      <span class="pill">Add twscrape behind your existing socket</span>
+      <span class="pill">Keep it an opt&#8209;in add&#8209;on</span>
+      <span class="pill">Put a memory layer in front</span>
+    </div>
+    <p class="line" style="margin-top:16px">That gets you the "tune them together" benefit you were after &mdash; at a <b>fraction of the maintenance and without breaking the project's glue&#8209;layer identity</b>. A from&#8209;scratch reverse&#8209;engineered fork was the most expensive path and turned out to be unnecessary.</p>
+  </div>
+
+  <!-- WHAT WE SET ASIDE -->
+  <h2>What we considered and set aside</h2>
+  <table class="cut">
+    <tr><th>Idea</th><th>Why not (for now)</th></tr>
+    <tr><td><span class="strike">Reverse&#8209;engineer it from scratch</span></td><td>Pointless &mdash; the code is free to copy directly.</td></tr>
+    <tr><td>Reuse this approach across all 12 other platforms</td><td>Genuinely strong, but wider than the X question you asked &mdash; revisit after X proves it.</td></tr>
+    <tr><td>Spin the fetcher out as its own public package</td><td>A distribution bet, better explored on its own.</td></tr>
+    <tr><td>Rotate across many accounts</td><td>Only worth it once you actually run more than one burner.</td></tr>
+    <tr><td>Re&#8209;source from X's public/RSS feeds if the private door closes</td><td>Good insurance, but speculative until that door actually closes.</td></tr>
+  </table>
+
+  <footer>
+    Generated from a 6&#8209;frame idea exploration (48 raw ideas &rarr; 6 survivors). Confidence and effort are rough guides for discussion, not commitments.
+  </footer>
+
+</div>
+</body>
+</html>
