@@ -293,7 +293,11 @@ class TestFetchHandle:
         assert res.posts == []
 
     def test_missing_twitter_exe(self, monkeypatch):
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: None)
+        # fetch_handle lives in agent_reach.x_fetch now; patch its real call site
+        # so this stays deterministic regardless of whether twitter is on PATH.
+        from agent_reach import x_fetch
+
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: None)
         res = fetch_handle("x", 5, {}, twitter_exe=None)
         assert res.error is not None
         assert "twitter" in res.error.lower()

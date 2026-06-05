@@ -1,0 +1,418 @@
+# -*- coding: utf-8 -*-
+"""Shared X (Twitter) fetch + map layer.
+
+This is the single code path that turns a list of handles into normalized,
+display-ready original posts by calling the already-installed ``twitter-cli``
+binary via subprocess. Two consumers share it:
+
+* ``scripts/x_board.py`` — renders the results as a local HTML board.
+* ``agent_reach/integrations/mcp_server.py`` — serializes the results as JSON
+  for a consuming AI agent (the ``fetch_follows`` / ``fetch_user_posts`` tools).
+
+It is a read-only glue layer: it never modifies upstream source, adds no new
+runtime dependency (stdlib only here — ``twitter-cli`` is an external binary,
+not a Python import), and involves no LLM. Cookies are loaded from
+``~/.agent-reach/config.yaml`` exactly as ``agent-reach configure`` wrote them
+and are passed to the subprocess via env vars only — they are never returned to
+callers (R8).
+
+Setup/precondition problems (missing cookies, missing follow-list) raise
+:class:`XBoardError`. Per-handle fetch failures never raise — they are captured
+on :class:`AccountResult.error` so one bad handle can't abort a batch (R5).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, List, Optional, Tuple
+from urllib.parse import quote as _urlquote
+
+# Defaults live under ~/.agent-reach/ so the git clone stays clean.
+DEFAULT_FOLLOW_FILE = Path.home() / ".agent-reach" / "follow.txt"
+# Repo-relative pointer shown in error messages (not used to read at runtime).
+SAMPLE_FOLLOW_FILE = "scripts/follow.sample.txt"
+
+
+class XBoardError(Exception):
+    """A setup/precondition failure (missing cookies or follow-list).
+
+    Raised only for whole-run problems that should stop before fetching. Per-handle
+    fetch failures are captured on :class:`AccountResult`, never raised.
+    """
+
+
+# ── Input layer ──────────────────────────────────────────────────────────────
+
+
+def load_cookies(config: Any = None) -> Tuple[str, str]:
+    """Return ``(auth_token, ct0)`` from Agent-Reach config.
+
+    Uses ``agent_reach.config.Config`` so it reads exactly what
+    ``agent-reach configure twitter-cookies`` wrote, and inherits Config's
+    uppercase env-var fallback (``TWITTER_AUTH_TOKEN`` / ``TWITTER_CT0``).
+
+    Raises :class:`XBoardError` with a remediation hint when either is absent.
+    """
+    if config is None:
+        try:
+            from agent_reach.config import Config
+        except ImportError as exc:  # pragma: no cover - environment guard
+            raise XBoardError(
+                "Could not import agent_reach. Run with the Agent-Reach "
+                "venv interpreter (e.g. ~/.agent-reach-venv/Scripts/python.exe)."
+            ) from exc
+        config = Config()
+
+    auth_token = config.get("twitter_auth_token")
+    ct0 = config.get("twitter_ct0")
+    if not auth_token or not ct0:
+        raise XBoardError(
+            "No Twitter/X cookies found in ~/.agent-reach/config.yaml.\n"
+            '  Fix: agent-reach configure twitter-cookies "auth_token=...; ct0=..."\n'
+            "  Export the header string from a dedicated/burner X account via Cookie-Editor."
+        )
+    return str(auth_token), str(ct0)
+
+
+def _clean_handles(lines: Iterable[str]) -> List[str]:
+    """Clean and de-duplicate a sequence of raw handle entries.
+
+    Each entry is treated like a follow-list line: a leading ``@`` is optional,
+    blank entries and lines starting with ``#`` are dropped, surrounding
+    whitespace is trimmed. Handles are de-duplicated case-insensitively (X screen
+    names are case-insensitive), keeping the first-seen spelling.
+    """
+    handles: List[str] = []
+    seen: set = set()
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        handle = line.lstrip("@").strip()
+        if not handle:
+            continue
+        key = handle.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        handles.append(handle)
+    return handles
+
+
+def parse_follow_list(path: Any) -> List[str]:
+    """Parse a follow-list file into a clean, ordered, de-duplicated handle list.
+
+    One handle per line; see :func:`_clean_handles` for the per-line rules.
+
+    Raises :class:`XBoardError` naming the path and the sample file if missing.
+    """
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise XBoardError(
+            f"Follow-list not found: {p}\n"
+            "  Create it with one @handle per line (blank lines and # comments are ignored).\n"
+            f"  See {SAMPLE_FOLLOW_FILE} for an example you can copy."
+        )
+    return _clean_handles(p.read_text(encoding="utf-8").splitlines())
+
+
+def resolve_handles(handles: Optional[Iterable[str]], file: Any) -> List[str]:
+    """Resolve which handles to fetch: an explicit list, else the follow-list file.
+
+    When ``handles`` is given and yields at least one valid entry after cleaning,
+    that cleaned list is used and the file is not read. Otherwise the follow-list
+    file is parsed (which raises :class:`XBoardError` if the file is missing).
+    """
+    if handles:
+        cleaned = _clean_handles(handles)
+        if cleaned:
+            return cleaned
+    return parse_follow_list(file)
+
+
+# ── Data model ───────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Post:
+    """A single normalized, display-ready original post.
+
+    ``id`` and ``handle`` are appended last (with defaults) so existing positional
+    construction — ``Post(text, created_at, likes, retweets, permalink)`` — keeps
+    working; :func:`normalize_post` populates them by keyword.
+    """
+
+    text: str
+    created_at: str
+    likes: int
+    retweets: int
+    permalink: str
+    id: str = ""
+    handle: str = ""
+
+
+@dataclass
+class AccountResult:
+    """The fetch outcome for one handle — either posts or a human error reason."""
+
+    handle: str
+    display_name: str
+    posts: List[Post] = field(default_factory=list)
+    error: Optional[str] = None
+    fetched_count: int = 0
+
+
+# ── Fetch layer ──────────────────────────────────────────────────────────────
+
+
+def resolve_twitter_exe() -> Optional[str]:
+    """Locate the ``twitter`` executable.
+
+    Prefers the binary next to the running interpreter (the venv's Scripts/bin
+    dir, where ``pip install twitter-cli`` puts it) so it works even when the venv
+    isn't "activated"; falls back to PATH.
+    """
+    exe_dir = Path(sys.executable).parent
+    for name in ("twitter.exe", "twitter"):
+        candidate = exe_dir / name
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which("twitter")
+
+
+def build_subprocess_env(auth_token: str, ct0: str) -> dict:
+    """Build the subprocess env carrying the X cookies to ``twitter-cli``.
+
+    Cookies travel via env vars only — never via argv or output — so they cannot
+    leak into rendered HTML or serialized JSON.
+    """
+    env = dict(os.environ)
+    env["TWITTER_AUTH_TOKEN"] = auth_token
+    env["TWITTER_CT0"] = ct0
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    """Coerce a value to int, tolerating None and bad types."""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _short(text: Optional[str], limit: int = 200) -> str:
+    """Collapse whitespace and truncate a (possibly multi-line) message."""
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) > limit:
+        return collapsed[:limit] + "..."
+    return collapsed
+
+
+def _extract_json(raw: str) -> Any:
+    """Parse JSON from CLI output, trimming any leading non-JSON noise.
+
+    Returns the parsed object, or ``None`` if nothing parseable is found.
+    """
+    if not raw:
+        return None
+    starts = [i for i in (raw.find("["), raw.find("{")) if i >= 0]
+    if not starts:
+        return None
+    try:
+        return json.loads(raw[min(starts):])
+    except ValueError:
+        return None
+
+
+def _items_from_payload(data: Any) -> List[dict]:
+    """Pull the list of tweet dicts out of twitter-cli's response envelope.
+
+    twitter-cli wraps success as ``{"ok": true, "schema_version": "1",
+    "data": [...]}``; tolerate a few alternative shapes and a bare list.
+    """
+    if isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            return data["data"]
+        for key in ("tweets", "results", "posts"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        return []
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def _post_text(item: dict) -> str:
+    """Best available post text. twitter-cli emits ``text``; ``full_text`` is the
+    raw x.com field — prefer it when present (defensive)."""
+    return item.get("full_text") or item.get("text") or ""
+
+
+def _is_repost(item: dict) -> bool:
+    """True if the item is a retweet/repost (not an original)."""
+    if item.get("isRetweet") is True or item.get("is_retweet") is True:
+        return True
+    if item.get("retweetedBy") or item.get("retweeted_by"):
+        return True
+    if item.get("retweeted_status") or item.get("retweeted_status_result"):
+        return True
+    return _post_text(item).lstrip().startswith("RT @")
+
+
+def _is_reply(item: dict) -> bool:
+    """True if the item is a reply.
+
+    twitter-cli's ``user-posts`` (the "Posts" tab) already excludes replies to
+    others server-side and *discards* the raw ``in_reply_to_*`` fields. We still
+    check those defensively (in case of a raw/alternate shape) and fall back to
+    the leading-``@`` mention heuristic for anything that slips through.
+    """
+    if (
+        item.get("in_reply_to_status_id_str")
+        or item.get("in_reply_to_screen_name")
+        or item.get("in_reply_to_user_id_str")
+    ):
+        return True
+    return _post_text(item).lstrip().startswith("@")
+
+
+def filter_original_posts(items: List[dict]) -> List[dict]:
+    """Keep only original posts — drop replies and reposts. Pure."""
+    originals = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _is_repost(item) or _is_reply(item):
+            continue
+        originals.append(item)
+    return originals
+
+
+def normalize_post(item: dict, handle: str) -> Post:
+    """Map a twitter-cli tweet dict to the small :class:`Post` model. Pure.
+
+    Tolerant of missing fields and of both the twitter-cli camelCase shape and a
+    raw snake_case shape (counts default to 0).
+    """
+    metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+    likes = _to_int(metrics.get("likes", item.get("favorite_count", item.get("favoriteCount"))))
+    retweets = _to_int(metrics.get("retweets", item.get("retweet_count", item.get("retweetCount"))))
+    created_at = item.get("createdAtISO") or item.get("createdAt") or item.get("created_at") or ""
+    tweet_id = str(item.get("id") or item.get("id_str") or "")
+    # URL-encode the handle for the path segment so an unusual follow-list entry
+    # can't produce a malformed link (handles are normally [A-Za-z0-9_] only).
+    handle_path = _urlquote(handle, safe="")
+    permalink = f"https://x.com/{handle_path}/status/{tweet_id}" if tweet_id else f"https://x.com/{handle_path}"
+    return Post(
+        text=_post_text(item),
+        created_at=created_at,
+        likes=likes,
+        retweets=retweets,
+        permalink=permalink,
+        id=tweet_id,
+        handle=handle,
+    )
+
+
+def extract_display_name(items: List[dict], handle: str) -> str:
+    """Read the author display name from the embedded author object; else @handle."""
+    for item in items:
+        if isinstance(item, dict):
+            author = item.get("author")
+            if isinstance(author, dict):
+                name = author.get("name") or author.get("screenName") or author.get("screen_name")
+                if name:
+                    return str(name)
+    return "@" + handle
+
+
+def fetch_handle(
+    handle: str,
+    count: int,
+    env: dict,
+    timeout: int = 60,
+    twitter_exe: Optional[str] = None,
+) -> AccountResult:
+    """Fetch one handle's recent original posts via twitter-cli.
+
+    Every failure mode (missing CLI, non-zero exit, timeout, unparseable output,
+    API error envelope, empty result) is captured as ``AccountResult.error`` —
+    this never raises so one bad handle can't abort the whole batch (R5).
+    """
+    fallback_name = "@" + handle
+    exe = twitter_exe or resolve_twitter_exe()
+    if not exe:
+        return AccountResult(
+            handle, fallback_name, [],
+            "twitter CLI not found. Run with the Agent-Reach venv, "
+            "or install it with: pip install twitter-cli",
+            0,
+        )
+
+    # Over-fetch so client-side filtering still leaves enough originals.
+    buffer = max(count * 2, count + 10)
+    cmd = [exe, "user-posts", handle, "-n", str(buffer), "--json"]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace",
+            env=env, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return AccountResult(handle, fallback_name, [], f"Timed out after {timeout}s.", 0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return AccountResult(handle, fallback_name, [], f"Failed to run twitter CLI: {exc}", 0)
+
+    data = _extract_json(proc.stdout or "")
+    # Structured error envelope: {"ok": false, "error": {"code","message"}}
+    if isinstance(data, dict) and data.get("ok") is False:
+        err = data.get("error") or {}
+        message = err.get("message") or err.get("code") or "Unknown API error."
+        return AccountResult(handle, fallback_name, [], _short(message), 0)
+    # A non-zero exit is a failure unless twitter-cli explicitly reported success
+    # (ok: true). This catches the case where the CLI exits non-zero but still
+    # emitted parseable-but-non-success JSON on stdout.
+    succeeded = isinstance(data, dict) and data.get("ok") is True
+    if proc.returncode != 0 and not succeeded:
+        message = _short(proc.stderr or proc.stdout) or f"twitter CLI exited with code {proc.returncode}."
+        return AccountResult(handle, fallback_name, [], message, 0)
+    if data is None:
+        message = _short(proc.stderr or proc.stdout) or f"twitter CLI exited with code {proc.returncode}."
+        return AccountResult(handle, fallback_name, [], message, 0)
+
+    items = _items_from_payload(data)
+    if not items:
+        return AccountResult(
+            handle, fallback_name, [],
+            "No posts returned (the account may be empty, protected, or suspended).",
+            0,
+        )
+
+    display_name = extract_display_name(items, handle)
+    originals = filter_original_posts(items)
+    posts = [normalize_post(item, handle) for item in originals][:count]
+    return AccountResult(handle, display_name, posts, None, len(posts))
+
+
+def fetch_accounts(handles: Iterable[str], count: int, timeout: int = 60) -> List[AccountResult]:
+    """Fetch recent original posts for several handles, sharing one auth + env.
+
+    Loads cookies once (raising :class:`XBoardError` if absent), resolves the
+    ``twitter`` binary once, then fetches each handle. Per-handle failures are
+    captured on each :class:`AccountResult`; only the cookie precondition raises.
+    """
+    auth_token, ct0 = load_cookies()
+    env = build_subprocess_env(auth_token, ct0)
+    twitter_exe = resolve_twitter_exe()
+    return [
+        fetch_handle(handle, count, env, timeout=timeout, twitter_exe=twitter_exe)
+        for handle in handles
+    ]
