@@ -10,8 +10,11 @@ binary via subprocess. Two consumers share it:
   for a consuming AI agent (the ``fetch_follows`` / ``fetch_user_posts`` tools).
 
 It is a read-only glue layer: it never modifies upstream source, adds no new
-runtime dependency (stdlib only here — ``twitter-cli`` is an external binary,
-not a Python import), and involves no LLM. Cookies are loaded from
+runtime dependency for the fetch mechanics (``twitter-cli`` is an external
+binary, not a Python import), and involves no LLM. The one third-party import is
+``loguru`` — already a core Agent-Reach dependency — used only to make
+best-effort failures (e.g. an X Article body that couldn't be fetched)
+discoverable rather than silent. Cookies are loaded from
 ``~/.agent-reach/config.yaml`` exactly as ``agent-reach configure`` wrote them
 and are passed to the subprocess via env vars only — they are never returned to
 callers (R8).
@@ -32,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
 from urllib.parse import quote as _urlquote
+
+from loguru import logger
 
 # Defaults live under ~/.agent-reach/ so the git clone stays clean.
 DEFAULT_FOLLOW_FILE = Path.home() / ".agent-reach" / "follow.txt"
@@ -426,8 +431,15 @@ def fetch_article_text(
     non-zero exit, error envelope, missing field). Never raises — a missing body
     must not abort the surrounding post fetch, it just leaves ``article_text`` empty.
 
+    This is a *second*, independent API call beyond ``user-posts``, so unlike a
+    truthful "zero originals" result an empty body here can also mean the call
+    itself failed (e.g. rate-limited). To keep that from being a silent
+    degradation, every failure path logs a warning. An empty ``article_text`` on
+    an ``is_article`` post may therefore indicate a logged fetch failure, not
+    necessarily a genuinely empty article.
+
     twitter-cli wraps the article as ``{"ok": true, "data": {... "articleText": ...}}``;
-    tolerate a bare object too.
+    tolerate a bare object too. Success is keyed off that shape, not the exit code.
     """
     if not tweet_id:
         return ""
@@ -440,13 +452,23 @@ def fetch_article_text(
             cmd, capture_output=True, encoding="utf-8", errors="replace",
             env=env, timeout=timeout,
         )
-    except Exception:  # timeout / OS error — best-effort only
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Environmental only — the process couldn't run/finish. A programming
+        # error (bad args, wrong types) should surface, not masquerade as no body.
+        logger.warning("X Article body fetch could not run for {}: {}", tweet_id, exc)
         return ""
     data = _extract_json(proc.stdout or "")
     if not isinstance(data, dict) or data.get("ok") is False:
+        logger.warning(
+            "X Article body fetch failed for {} (rc={}): {}",
+            tweet_id, proc.returncode, _short(proc.stderr or proc.stdout),
+        )
         return ""
     payload = data.get("data") if isinstance(data.get("data"), dict) else data
-    return str(payload.get("articleText") or payload.get("article_text") or "")
+    body = str(payload.get("articleText") or payload.get("article_text") or "")
+    if not body:
+        logger.debug("X Article {} returned an empty body.", tweet_id)
+    return body
 
 
 def fetch_handle(
@@ -562,6 +584,10 @@ def post_to_dict(post: Post) -> dict:
     the full metric set, attached ``media``/``urls``, ``lang``, and the X Article
     fields. ``is_article`` is a convenience flag derived from ``article_title``;
     ``article_text`` carries the full long-form body (empty for normal posts).
+
+    Note: an ``is_article`` post with an empty ``article_text`` is ambiguous —
+    it usually means a genuinely empty body, but can also mean the separate body
+    fetch failed (see :func:`fetch_article_text`, which logs every such failure).
     """
     return {
         "id": post.id,
