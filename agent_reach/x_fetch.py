@@ -956,13 +956,13 @@ def fetch_accounts(
 
 def _get_cache_ttl() -> int:
     """Resolve the X-fetch cache TTL (seconds) from config; default 300, 0 = off."""
+    from agent_reach.config import DEFAULT_X_CACHE_TTL
+
     try:
-        from agent_reach.config import DEFAULT_X_CACHE_TTL, Config
+        from agent_reach.config import Config
 
         cfg = Config()
     except Exception:  # pragma: no cover - config read is best-effort
-        from agent_reach.config import DEFAULT_X_CACHE_TTL
-
         return DEFAULT_X_CACHE_TTL
     return _to_int(cfg.get("x_cache_ttl", DEFAULT_X_CACHE_TTL), DEFAULT_X_CACHE_TTL)
 
