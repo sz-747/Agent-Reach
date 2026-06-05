@@ -934,7 +934,37 @@ def fetch_accounts(
     backend.preflight(env, twitter_exe)
     if not handles:
         return []
-    return _fetch_accounts_concurrent(handles, count, env, twitter_exe, timeout, backend)
+
+    # Backend-agnostic cache in front of the fan-out: fresh (backend, handle,
+    # count) reads are served without re-fetching and concurrent identical reads
+    # coalesce into one fetch. ``x_cache_ttl = 0`` disables it (always-fetch).
+    from agent_reach import x_cache
+
+    def _fetch_misses(miss_handles: List[str]) -> List[AccountResult]:
+        return _fetch_accounts_concurrent(
+            miss_handles, count, env, twitter_exe, timeout, backend
+        )
+
+    return x_cache.get_or_fetch(
+        getattr(backend, "name", "unknown"),
+        handles,
+        count,
+        _fetch_misses,
+        _get_cache_ttl(),
+    )
+
+
+def _get_cache_ttl() -> int:
+    """Resolve the X-fetch cache TTL (seconds) from config; default 300, 0 = off."""
+    try:
+        from agent_reach.config import DEFAULT_X_CACHE_TTL, Config
+
+        cfg = Config()
+    except Exception:  # pragma: no cover - config read is best-effort
+        from agent_reach.config import DEFAULT_X_CACHE_TTL
+
+        return DEFAULT_X_CACHE_TTL
+    return _to_int(cfg.get("x_cache_ttl", DEFAULT_X_CACHE_TTL), DEFAULT_X_CACHE_TTL)
 
 
 # ── Serialization (stable JSON schema owned by this project) ──────────────────

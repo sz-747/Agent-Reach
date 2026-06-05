@@ -18,6 +18,14 @@ import yaml
 # and single source of truth for it.
 DEFAULT_X_BACKEND = "twitter_cli"
 
+# Default TTL (seconds) for the backend-agnostic X fetch cache
+# (see ``agent_reach.x_cache``). Identical ``(backend, handle, count)`` reads
+# inside this window are served without re-fetching. Set the ``x_cache_ttl``
+# config key (or ``X_CACHE_TTL`` env var) to override; ``0`` disables the cache
+# entirely (every read goes straight to the backend). This constant is the
+# documented default and single source of truth.
+DEFAULT_X_CACHE_TTL = 300
+
 
 class Config:
     """Manages Agent Reach configuration."""
