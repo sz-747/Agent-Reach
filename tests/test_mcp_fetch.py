@@ -156,6 +156,14 @@ class TestFetchUserPosts:
         out = mcp_server._run_fetch_user_posts({"handle": "OpenAI"})
         assert out["ok"] is False
 
+    def test_empty_result_is_truthful_not_indexerror(self, monkeypatch):
+        # Internal invariant guard: if fetch_accounts ever returns no result for
+        # the handle, surface a truthful error instead of raising IndexError.
+        monkeypatch.setattr(mcp_server, "fetch_accounts", lambda handles, count: [])
+        out = mcp_server._run_fetch_user_posts({"handle": "OpenAI"})
+        assert out["ok"] is False
+        assert "OpenAI" in out["error"]
+
 
 # ── End-to-end through the real fetch chain (only subprocess mocked) ──────────
 

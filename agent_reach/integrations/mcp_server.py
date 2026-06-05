@@ -12,6 +12,8 @@ import asyncio
 import json
 import sys
 
+from loguru import logger
+
 from agent_reach.config import Config
 from agent_reach.core import AgentReach
 from agent_reach.x_fetch import (
@@ -79,6 +81,11 @@ def _run_fetch_user_posts(arguments: dict) -> dict:
         accounts = fetch_accounts([handle], count)
     except XBoardError as exc:
         return {"ok": False, "error": str(exc)}
+    if not accounts:
+        # fetch_accounts returns one result per handle today, so this is an
+        # internal invariant guard — surface it truthfully rather than letting
+        # an IndexError fall through to the generic catch-all.
+        return {"ok": False, "error": f"No result returned for handle '{handle}'."}
     return {"ok": True, "account": account_result_to_dict(accounts[0])}
 
 
@@ -172,7 +179,15 @@ def create_server():
             text = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
             return [TextContent(type="text", text=text)]
         except Exception as e:
-            return [TextContent(type="text", text=f"Error: {str(e)}")]
+            # Last-resort net so one bad tool call can't crash the stdio loop.
+            # Keep the JSON envelope (so a consumer parsing {"ok": ...} still
+            # works on the failure path) and name the exception type so a real
+            # bug is distinguishable from an ordinary operational error. The
+            # traceback goes to stderr — never stdout, which carries the MCP
+            # protocol.
+            logger.exception(f"Unhandled error in MCP tool {name!r}")
+            err = {"ok": False, "error": f"Internal error in tool '{name}': {type(e).__name__}: {e}"}
+            return [TextContent(type="text", text=json.dumps(err, ensure_ascii=False, indent=2))]
 
     return server
 
