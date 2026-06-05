@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Tests for 'agent-reach skill' command and _install_skill / _uninstall_skill."""
 
 import importlib.resources
@@ -118,7 +118,10 @@ class TestSkillCommand(unittest.TestCase):
                 content = f.read()
             self.assertTrue(content.strip())
             self.assertIn("Give your AI agent eyes to see the entire internet.", content)
-            self.assertNotIn("搜推特", content)
+            self.assertFalse(
+                any("\u4e00" <= ch <= "\u9fff" for ch in content),
+                "English skill should contain no Chinese characters",
+            )
             self.assertTrue(
                 os.path.exists(os.path.join(skill_parent, "agent-reach", "references"))
             )

@@ -1,28 +1,28 @@
-# 职场招聘
+# Career & Recruiting
 
-LinkedIn。
+LinkedIn.
 
 ## LinkedIn
 
 ```bash
-# 获取个人资料
+# Get a personal profile
 mcporter call 'linkedin-scraper.get_person_profile(linkedin_url: "https://linkedin.com/in/username")'
 
-# 搜索人才
+# Search people
 mcporter call 'linkedin-scraper.search_people(keyword: "AI engineer", limit: 10)'
 
-# 获取公司资料
+# Get a company profile
 mcporter call 'linkedin-scraper.get_company_profile(linkedin_url: "https://linkedin.com/company/xxx")'
 
-# 搜索职位
+# Search jobs
 mcporter call 'linkedin-scraper.search_jobs(keyword: "software engineer", limit: 10)'
 ```
 
-> **需要登录**: LinkedIn scraper 需要有效的登录态。
+> **Login required**: The LinkedIn scraper requires a valid logged-in session.
 
-### Fallback 方案
+### Fallback option
 
-如果 MCP 不可用，可以用 Jina Reader：
+If the MCP is unavailable, you can use Jina Reader:
 
 ```bash
 curl -s "https://r.jina.ai/https://linkedin.com/in/username"
