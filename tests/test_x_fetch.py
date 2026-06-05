@@ -7,6 +7,8 @@ the ``import x_board`` back-compat surface.
 """
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -176,6 +178,122 @@ class TestFetchAccounts:
         assert by_handle["good"].fetched_count == 1
         assert by_handle["bad"].error is not None
         assert by_handle["bad"].posts == []
+
+
+# ── U1: bounded-concurrent fan-out ───────────────────────────────────────────
+
+
+class TestConcurrentFanout:
+    def _quiet_preconditions(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("auth", "ct0"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
+        monkeypatch.setattr(x_fetch, "_preflight_auth", lambda *a, **k: None)
+
+    def test_handles_fetched_concurrently(self, monkeypatch):
+        # N == MAX_FETCH_CONCURRENCY handles each "take" 0.2s; concurrent wall
+        # time is ~one slot (0.2s), not the serial sum (~1.0s).
+        self._quiet_preconditions(monkeypatch)
+
+        def slow_fetch(handle, count, env, timeout=60, twitter_exe=None):
+            time.sleep(0.2)
+            return AccountResult(handle, "@" + handle, [], None, 0)
+
+        monkeypatch.setattr(x_fetch, "fetch_handle", slow_fetch)
+        handles = [f"h{i}" for i in range(x_fetch.MAX_FETCH_CONCURRENCY)]
+        start = time.perf_counter()
+        results = fetch_accounts(handles, 5)
+        elapsed = time.perf_counter() - start
+        assert [r.handle for r in results] == handles      # input order preserved
+        assert elapsed < 0.6, f"fan-out not concurrent (took {elapsed:.2f}s)"
+
+    def test_in_flight_subprocess_count_is_bounded(self, monkeypatch):
+        # More handles than the cap → the real fetch_handle runs, but concurrent
+        # subprocess calls never exceed MAX_FETCH_CONCURRENCY.
+        self._quiet_preconditions(monkeypatch)
+        lock = threading.Lock()
+        state = {"current": 0, "max": 0}
+
+        def fake_run(cmd, **kwargs):
+            with lock:
+                state["current"] += 1
+                state["max"] = max(state["max"], state["current"])
+            time.sleep(0.05)
+            with lock:
+                state["current"] -= 1
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet(screen=cmd[2])])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        handles = [f"h{i}" for i in range(12)]
+        results = fetch_accounts(handles, 5)
+        assert len(results) == 12
+        assert all(r.error is None for r in results)
+        assert state["max"] <= x_fetch.MAX_FETCH_CONCURRENCY
+        assert state["max"] >= 2  # actually ran in parallel, not serially
+
+    def test_article_fetches_stay_within_bound(self, monkeypatch):
+        # Article-bearing handles trigger a second `article` subprocess per post;
+        # because those run inside each worker, total in-flight stays bounded.
+        self._quiet_preconditions(monkeypatch)
+        lock = threading.Lock()
+        state = {"current": 0, "max": 0}
+
+        def fake_run(cmd, **kwargs):
+            with lock:
+                state["current"] += 1
+                state["max"] = max(state["max"], state["current"])
+            time.sleep(0.03)
+            with lock:
+                state["current"] -= 1
+            if cmd[1] == "article":
+                return _FakeProc(stdout=json.dumps(
+                    {"ok": True, "data": {"id": cmd[2], "articleText": "BODY"}}))
+            items = [_tweet(tid="100", text="https://t.co/x", screen=cmd[2], articleTitle="Title")]
+            return _FakeProc(stdout=json.dumps(_envelope(items)))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        handles = [f"h{i}" for i in range(8)]
+        results = fetch_accounts(handles, 5)
+        assert all(r.posts[0].article_text == "BODY" for r in results)
+        assert state["max"] <= x_fetch.MAX_FETCH_CONCURRENCY
+
+    def test_one_hung_handle_hits_batch_deadline(self, monkeypatch):
+        # A single slow handle must not stall the wave: it gets a deadline error
+        # while the rest complete.
+        self._quiet_preconditions(monkeypatch)
+        monkeypatch.setattr(x_fetch, "BATCH_DEADLINE_SLACK", 0)
+
+        def fetch(handle, count, env, timeout=60, twitter_exe=None):
+            if handle == "slow":
+                time.sleep(0.6)
+            return AccountResult(handle, "@" + handle, [_tweet_post(handle)], None, 1)
+
+        monkeypatch.setattr(x_fetch, "fetch_handle", fetch)
+        results = fetch_accounts(["fast", "slow"], 5, timeout=0.2)
+        by_handle = {r.handle: r for r in results}
+        assert by_handle["fast"].error is None
+        assert by_handle["fast"].posts
+        assert by_handle["slow"].error is not None
+        assert "deadline" in by_handle["slow"].error.lower()
+
+    def test_worker_exception_becomes_account_error(self, monkeypatch):
+        # If a worker somehow raises (fetch_handle is normally never-raise), the
+        # batch still returns a captured per-handle error instead of blowing up.
+        self._quiet_preconditions(monkeypatch)
+
+        def boom(handle, count, env, timeout=60, twitter_exe=None):
+            if handle == "bad":
+                raise RuntimeError("unexpected")
+            return AccountResult(handle, "@" + handle, [], None, 0)
+
+        monkeypatch.setattr(x_fetch, "fetch_handle", boom)
+        results = fetch_accounts(["ok", "bad"], 5)
+        by_handle = {r.handle: r for r in results}
+        assert by_handle["ok"].error is None
+        assert by_handle["bad"].error is not None
+
+
+def _tweet_post(handle):
+    return Post("hi", "2026-06-05T10:00:00+00:00", 0, 0, f"https://x.com/{handle}/status/1")
 
 
 # ── U3: auth pre-flight (_preflight_auth) ────────────────────────────────────

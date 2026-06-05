@@ -381,12 +381,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        auth_token, ct0 = load_cookies()
-    except XBoardError as exc:
-        print(f"[setup] {exc}", file=sys.stderr)
-        return 2
-
-    try:
         handles = parse_follow_list(args.file)
     except XBoardError as exc:
         print(f"[setup] {exc}", file=sys.stderr)
@@ -399,15 +393,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    env = build_subprocess_env(auth_token, ct0)
-
-    twitter_exe = resolve_twitter_exe()
-    results: List[AccountResult] = []
-    for handle in handles:
-        print(f"  fetching @{handle} ...", file=sys.stderr)
-        results.append(
-            fetch_handle(handle, args.count, env, timeout=args.timeout, twitter_exe=twitter_exe)
-        )
+    # Fetch every handle through the shared, bounded-concurrent fetch layer (U1):
+    # cookie loading, the auth pre-flight, and the capped parallel fan-out all
+    # live in one place shared with the MCP server (no duplicated serial loop).
+    # Whole-run preconditions — missing cookies, an expired session — raise
+    # XBoardError, which is the board's setup-error exit (2).
+    print(f"  fetching {len(handles)} account(s) ...", file=sys.stderr)
+    try:
+        results = fetch_accounts(handles, args.count, timeout=args.timeout)
+    except XBoardError as exc:
+        print(f"[setup] {exc}", file=sys.stderr)
+        return 2
 
     document = render_html(results, datetime.now(timezone.utc))
     out_path = Path(args.out).expanduser()

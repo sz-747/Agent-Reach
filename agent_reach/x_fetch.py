@@ -26,6 +26,7 @@ on :class:`AccountResult.error` so one bad handle can't abort a batch (R5).
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -52,6 +53,17 @@ MAX_FETCH_COUNT = 50
 # Auth pre-flight (U3): how long the single ``twitter status`` probe may take
 # before it is treated as inconclusive (and the batch proceeds anyway).
 PREFLIGHT_TIMEOUT = 15
+
+# Bounded fan-out (U1): how many handle fetches run concurrently. ``subprocess.run``
+# releases the GIL while it waits on twitter-cli, so a thread pool buys real
+# wall-clock concurrency; the cap keeps in-flight subprocesses bounded across the
+# whole batch. Article body fetches run serially inside each :func:`fetch_handle`,
+# so a worker holds at most one subprocess at a time — total in-flight therefore
+# stays ≤ MAX_FETCH_CONCURRENCY whether the calls are user-posts or article bodies.
+MAX_FETCH_CONCURRENCY = 5
+# Extra wall-clock slack on top of the per-handle timeout before the whole batch
+# is abandoned, so one hung handle can't stall the wave indefinitely.
+BATCH_DEADLINE_SLACK = 10
 
 
 class XBoardError(Exception):
@@ -588,23 +600,81 @@ def _preflight_auth(
     # "ok: true" or any unrecognized output → proceed (fail-open).
 
 
+def _fetch_accounts_concurrent(
+    handles: List[str],
+    count: int,
+    env: dict,
+    twitter_exe: Optional[str],
+    timeout: int,
+) -> List[AccountResult]:
+    """Fetch every handle through a bounded thread pool, preserving input order.
+
+    Each handle runs the existing synchronous :func:`fetch_handle` in a worker
+    thread; ``subprocess.run`` releases the GIL while it waits, so N handles
+    complete in roughly one slot's wall-clock time instead of the sum. In-flight
+    subprocesses stay capped at :data:`MAX_FETCH_CONCURRENCY` (article body
+    fetches run serially inside each worker, so a worker holds at most one).
+
+    Never raises (R5): a worker that somehow errors, or a handle still running
+    past the batch deadline, is captured as an ``AccountResult.error`` so one bad
+    or hung handle can't abort or stall the batch.
+    """
+    workers = max(1, min(MAX_FETCH_CONCURRENCY, len(handles)))
+    batch_deadline = timeout + BATCH_DEADLINE_SLACK
+    results: List[AccountResult] = [None] * len(handles)  # type: ignore[list-item]
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="x-fetch"
+    )
+    try:
+        future_to_index = {
+            pool.submit(
+                fetch_handle, handle, count, env, timeout=timeout, twitter_exe=twitter_exe
+            ): i
+            for i, handle in enumerate(handles)
+        }
+        _, not_done = concurrent.futures.wait(future_to_index, timeout=batch_deadline)
+        for future, i in future_to_index.items():
+            handle = handles[i]
+            if future in not_done:
+                future.cancel()
+                results[i] = AccountResult(
+                    handle, "@" + handle, [],
+                    f"Batch deadline exceeded ({batch_deadline}s) before this handle finished.",
+                    0,
+                )
+                continue
+            try:
+                results[i] = future.result()
+            except Exception as exc:  # pragma: no cover - fetch_handle is itself never-raise
+                results[i] = AccountResult(
+                    handle, "@" + handle, [], f"Failed to run twitter CLI: {exc}", 0
+                )
+    finally:
+        # Don't block the batch on a hung subprocess: stragglers finish (or are
+        # cancelled if unstarted) in the background. ``cancel_futures`` needs
+        # py3.9+, which Agent-Reach targets (3.10+).
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
+
+
 def fetch_accounts(handles: Iterable[str], count: int, timeout: int = 60) -> List[AccountResult]:
     """Fetch recent original posts for several handles, sharing one auth + env.
 
     Loads cookies once (raising :class:`XBoardError` if absent), resolves the
     ``twitter`` binary once, runs a single auth pre-flight (raising
-    :class:`XBoardError` on a definitively expired session), then fetches each
-    handle. Per-handle failures are captured on each :class:`AccountResult`; only
-    whole-run preconditions (cookies, auth) raise.
+    :class:`XBoardError` on a definitively expired session), then fetches the
+    handles through a bounded-concurrent fan-out (:func:`_fetch_accounts_concurrent`).
+    Results stay in input order. Per-handle failures are captured on each
+    :class:`AccountResult`; only whole-run preconditions (cookies, auth) raise.
     """
+    handles = list(handles)
     auth_token, ct0 = load_cookies()
     env = build_subprocess_env(auth_token, ct0)
     twitter_exe = resolve_twitter_exe()
     _preflight_auth(env, twitter_exe)
-    return [
-        fetch_handle(handle, count, env, timeout=timeout, twitter_exe=twitter_exe)
-        for handle in handles
-    ]
+    if not handles:
+        return []
+    return _fetch_accounts_concurrent(handles, count, env, twitter_exe, timeout)
 
 
 # ── Serialization (stable JSON schema owned by this project) ──────────────────

@@ -409,11 +409,12 @@ class TestMain:
     def test_happy_path_writes_and_opens(self, tmp_path, monkeypatch):
         follow = self._setup_follow(tmp_path)
         out = tmp_path / "board.html"
-        monkeypatch.setattr(x_board, "load_cookies", lambda *a, **k: ("a", "b"))
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: "twitter")
         monkeypatch.setattr(
-            x_board, "fetch_handle",
-            lambda h, *a, **k: _result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 1, 1, f"https://x.com/{h}/status/1")]),
+            x_board, "fetch_accounts",
+            lambda handles, count, timeout=60: [
+                _result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 1, 1, f"https://x.com/{h}/status/1")])
+                for h in handles
+            ],
         )
         opened = {}
         monkeypatch.setattr(x_board.webbrowser, "open", lambda url: opened.setdefault("url", url))
@@ -426,9 +427,13 @@ class TestMain:
     def test_no_open_suppresses_browser(self, tmp_path, monkeypatch):
         follow = self._setup_follow(tmp_path)
         out = tmp_path / "board.html"
-        monkeypatch.setattr(x_board, "load_cookies", lambda *a, **k: ("a", "b"))
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: "twitter")
-        monkeypatch.setattr(x_board, "fetch_handle", lambda h, *a, **k: _result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 0, 0, "https://x.com/x/status/1")]))
+        monkeypatch.setattr(
+            x_board, "fetch_accounts",
+            lambda handles, count, timeout=60: [
+                _result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 0, 0, "https://x.com/x/status/1")])
+                for h in handles
+            ],
+        )
         called = {"n": 0}
         monkeypatch.setattr(x_board.webbrowser, "open", lambda url: called.__setitem__("n", called["n"] + 1))
         rc = main(["--file", str(follow), "--out", str(out), "--no-open"])
@@ -438,15 +443,17 @@ class TestMain:
     def test_partial_returns_1(self, tmp_path, monkeypatch):
         follow = self._setup_follow(tmp_path, handles=("good", "bad"))
         out = tmp_path / "board.html"
-        monkeypatch.setattr(x_board, "load_cookies", lambda *a, **k: ("a", "b"))
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: "twitter")
 
-        def fake_fetch(h, *a, **k):
-            if h == "bad":
-                return _result(handle=h, name="@bad", error="boom")
-            return _result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 0, 0, "https://x.com/good/status/1")])
+        def fake_fetch_accounts(handles, count, timeout=60):
+            results = []
+            for h in handles:
+                if h == "bad":
+                    results.append(_result(handle=h, name="@bad", error="boom"))
+                else:
+                    results.append(_result(handle=h, posts=[Post("hi", "2026-06-05T11:00:00+00:00", 0, 0, "https://x.com/good/status/1")]))
+            return results
 
-        monkeypatch.setattr(x_board, "fetch_handle", fake_fetch)
+        monkeypatch.setattr(x_board, "fetch_accounts", fake_fetch_accounts)
         monkeypatch.setattr(x_board.webbrowser, "open", lambda url: None)
         rc = main(["--file", str(follow), "--out", str(out), "--no-open"])
         assert rc == 1
@@ -460,10 +467,12 @@ class TestMain:
     def test_missing_cookies_returns_2(self, tmp_path, monkeypatch):
         follow = self._setup_follow(tmp_path)
 
-        def boom(*a, **k):
+        def boom(handles, count, timeout=60):
             raise XBoardError("No Twitter/X cookies found")
 
-        monkeypatch.setattr(x_board, "load_cookies", boom)
+        # Cookies are loaded inside the shared fetch layer now; a missing-cookie
+        # (or expired-session) XBoardError is the board's setup error (exit 2).
+        monkeypatch.setattr(x_board, "fetch_accounts", boom)
         rc = main(["--file", str(follow), "--out", str(tmp_path / "o.html"), "--no-open"])
         assert rc == 2
 
@@ -478,14 +487,12 @@ class TestMain:
         follow = self._setup_follow(tmp_path, handles=("OpenAI",))
         out = tmp_path / "board.html"
         seen = {}
-        monkeypatch.setattr(x_board, "load_cookies", lambda *a, **k: ("a", "b"))
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: "twitter")
 
-        def fake_fetch(h, count, env, **k):
+        def fake_fetch_accounts(handles, count, timeout=60):
             seen["count"] = count
-            return _result(handle=h, posts=[])
+            return [_result(handle=h, posts=[]) for h in handles]
 
-        monkeypatch.setattr(x_board, "fetch_handle", fake_fetch)
+        monkeypatch.setattr(x_board, "fetch_accounts", fake_fetch_accounts)
         monkeypatch.setattr(x_board.webbrowser, "open", lambda url: None)
         main(["--file", str(follow), "--out", str(out), "-n", "3", "--no-open"])
         assert seen["count"] == 3
@@ -534,12 +541,20 @@ class TestRenderRichContent:
 
 class TestIntegration:
     def test_end_to_end_with_mocked_subprocess(self, tmp_path, monkeypatch):
-        """No mocks on the filter/normalize/render chain — only the subprocess."""
+        """No mocks on the filter/normalize/render chain — only the subprocess.
+
+        Exercises the full board → shared fetch_accounts (bounded-concurrent) →
+        filter/normalize/render path; only the twitter-cli subprocess is faked.
+        """
+        from agent_reach import x_fetch
+
         follow = tmp_path / "follow.txt"
         follow.write_text("OpenAI\nAnthropicAI\n", encoding="utf-8")
         out = tmp_path / "board.html"
 
         def fake_run(cmd, **kwargs):
+            if cmd[1] == "status":  # U3 auth pre-flight
+                return _FakeProc(stdout="ok: true")
             # cmd is [exe, "user-posts", handle, "-n", N, "--json"]
             handle = cmd[2]
             items = [
@@ -548,8 +563,10 @@ class TestIntegration:
             ]
             return _FakeProc(stdout=__import__("json").dumps(_envelope(items)))
 
-        monkeypatch.setattr(x_board, "load_cookies", lambda *a, **k: ("a", "b"))
-        monkeypatch.setattr(x_board, "resolve_twitter_exe", lambda: "twitter")
+        # Cookies + exe are resolved inside the shared layer; subprocess.run is the
+        # same module object for x_board and x_fetch, so one patch covers both.
+        monkeypatch.setattr(x_fetch, "load_cookies", lambda *a, **k: ("a", "b"))
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: "twitter")
         monkeypatch.setattr(x_board.subprocess, "run", fake_run)
         monkeypatch.setattr(x_board.webbrowser, "open", lambda url: None)
 
