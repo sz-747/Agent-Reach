@@ -13,7 +13,11 @@ import pytest
 from agent_reach.integrations import mcp_server
 from agent_reach.x_fetch import AccountResult, Post
 
-POST_SCHEMA_KEYS = {"id", "handle", "text", "created_at", "url", "likes", "retweets"}
+POST_SCHEMA_KEYS = {
+    "id", "handle", "text", "created_at", "url",
+    "likes", "retweets", "replies", "quotes", "views", "bookmarks",
+    "media", "urls", "lang", "is_article", "article_title", "article_text",
+}
 
 
 def _post(handle="OpenAI", tid="1", text="hello"):

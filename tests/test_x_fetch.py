@@ -17,12 +17,22 @@ from agent_reach.x_fetch import (
     XBoardError,
     build_subprocess_env,
     fetch_accounts,
+    fetch_article_text,
     fetch_handle,
     filter_original_posts,
     normalize_post,
     parse_follow_list,
+    post_to_dict,
     resolve_handles,
 )
+
+# The full stable JSON schema the MCP consumers depend on (kept in sync with
+# tests/test_mcp_fetch.py::POST_SCHEMA_KEYS).
+POST_SCHEMA_KEYS = {
+    "id", "handle", "text", "created_at", "url",
+    "likes", "retweets", "replies", "quotes", "views", "bookmarks",
+    "media", "urls", "lang", "is_article", "article_title", "article_text",
+}
 
 
 def _tweet(tid="111", text="hello world", name="Display Name", screen="someone", **extra):
@@ -185,3 +195,118 @@ class TestFetchHandlePackagePath:
         assert res.posts[0].id == "42"
         assert res.posts[0].handle == "OpenAI"
         assert res.posts[0].text == "yo"
+
+
+# ── Rich-content enrichment (media / links / full metrics / lang) ─────────────
+
+
+class TestPostEnrichment:
+    def test_normalize_reads_rich_fields(self):
+        item = _tweet(
+            tid="9", text="hi",
+            media=[{"type": "photo", "url": "https://pbs.x/img.jpg", "width": 1200, "height": 800}],
+            urls=["https://example.com/post"],
+            lang="en",
+            metrics={"likes": 5, "retweets": 2, "replies": 3, "quotes": 1, "views": 1000, "bookmarks": 4},
+        )
+        p = normalize_post(item, "acct")
+        assert (p.replies, p.quotes, p.views, p.bookmarks) == (3, 1, 1000, 4)
+        assert p.media == [{"type": "photo", "url": "https://pbs.x/img.jpg", "width": 1200, "height": 800}]
+        assert p.urls == ["https://example.com/post"]
+        assert p.lang == "en"
+        assert p.article_title == "" and p.article_text == ""
+
+    def test_missing_rich_fields_default_safely(self):
+        p = normalize_post({"id": "1", "text": "bare"}, "acct")
+        assert p.media == [] and p.urls == [] and p.lang == ""
+        assert (p.replies, p.quotes, p.views, p.bookmarks) == (0, 0, 0, 0)
+
+    def test_malformed_media_entries_skipped(self):
+        item = _tweet(tid="1", media=["not-a-dict", {"type": "photo"}, {"url": "https://ok/i.jpg"}])
+        p = normalize_post(item, "acct")
+        # only the entry carrying a url survives
+        assert p.media == [{"type": "media", "url": "https://ok/i.jpg", "width": 0, "height": 0}]
+
+    def test_post_to_dict_has_full_stable_schema(self):
+        d = post_to_dict(normalize_post(_tweet(tid="1"), "acct"))
+        assert set(d.keys()) == POST_SCHEMA_KEYS
+        assert d["is_article"] is False
+
+
+# ── X Article detection + body fetch ─────────────────────────────────────────
+
+
+class TestFetchArticleText:
+    def test_success_returns_body(self, monkeypatch):
+        out = {"ok": True, "schema_version": "1",
+               "data": {"id": "5", "articleTitle": "T", "articleText": "BODY"}}
+        monkeypatch.setattr(x_fetch.subprocess, "run", lambda *a, **k: _FakeProc(stdout=json.dumps(out)))
+        assert fetch_article_text("5", {}, twitter_exe="twitter") == "BODY"
+
+    def test_error_envelope_returns_empty(self, monkeypatch):
+        out = {"ok": False, "error": {"code": "not_found", "message": "no article"}}
+        monkeypatch.setattr(x_fetch.subprocess, "run",
+                            lambda *a, **k: _FakeProc(stdout=json.dumps(out), returncode=1))
+        assert fetch_article_text("5", {}, twitter_exe="twitter") == ""
+
+    def test_no_exe_returns_empty(self, monkeypatch):
+        monkeypatch.setattr(x_fetch, "resolve_twitter_exe", lambda: None)
+        assert fetch_article_text("5", {}, twitter_exe=None) == ""
+
+    def test_empty_id_returns_empty(self):
+        assert fetch_article_text("", {}, twitter_exe="twitter") == ""
+
+    def test_timeout_returns_empty(self, monkeypatch):
+        def boom(*a, **k):
+            raise x_fetch.subprocess.TimeoutExpired(cmd="twitter", timeout=60)
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", boom)
+        assert fetch_article_text("5", {}, twitter_exe="twitter") == ""
+
+
+class TestFetchHandleArticles:
+    def test_article_post_gets_body_via_extra_call(self, monkeypatch):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd[1])
+            if cmd[1] == "user-posts":
+                items = [_tweet(tid="100", text="https://t.co/x", articleTitle="The Long Game")]
+                return _FakeProc(stdout=json.dumps(_envelope(items)))
+            if cmd[1] == "article":
+                out = {"ok": True, "data": {"id": cmd[2], "articleText": "FULL BODY HERE"}}
+                return _FakeProc(stdout=json.dumps(out))
+            return _FakeProc(stdout="{}")
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        post = res.posts[0]
+        assert post.article_title == "The Long Game"
+        assert post.article_text == "FULL BODY HERE"
+        assert "article" in calls  # the extra body call fired
+        assert post_to_dict(post)["is_article"] is True
+
+    def test_non_article_makes_no_extra_call(self, monkeypatch):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd[1])
+            return _FakeProc(stdout=json.dumps(_envelope([_tweet(tid="1", text="normal")])))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        assert res.posts[0].article_text == ""
+        assert calls == ["user-posts"]  # no article probe for ordinary posts
+
+    def test_article_body_fetch_failure_is_non_fatal(self, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "article":
+                return _FakeProc(stdout=json.dumps({"ok": False, "error": {"code": "not_found"}}), returncode=1)
+            items = [_tweet(tid="100", text="https://t.co/x", articleTitle="Title Only")]
+            return _FakeProc(stdout=json.dumps(_envelope(items)))
+
+        monkeypatch.setattr(x_fetch.subprocess, "run", fake_run)
+        res = fetch_handle("acct", 5, {}, twitter_exe="twitter")
+        assert res.error is None  # the post still comes through
+        assert res.posts[0].article_title == "Title Only"
+        assert res.posts[0].article_text == ""  # body just empty

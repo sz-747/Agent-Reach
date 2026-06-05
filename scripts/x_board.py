@@ -54,6 +54,7 @@ from agent_reach.x_fetch import (  # noqa: F401
     build_subprocess_env,
     extract_display_name,
     fetch_accounts,
+    fetch_article_text,
     fetch_handle,
     filter_original_posts,
     load_cookies,
@@ -143,9 +144,20 @@ main { max-width: 720px; margin: 0 auto; padding: 20px 16px 60px; }
 .post { padding: 14px 16px; border-bottom: 1px solid #f2f5f7; }
 .post:last-child { border-bottom: none; }
 .post-text { word-wrap: break-word; margin-bottom: 8px; }
-.post-meta { display: flex; align-items: center; gap: 16px; font-size: .85rem; color: #657786; }
+.post-meta { display: flex; align-items: center; gap: 14px; font-size: .85rem; color: #657786; flex-wrap: wrap; }
 .post-meta .permalink { margin-left: auto; color: #1d9bf0; text-decoration: none; }
 .post-meta .permalink:hover { text-decoration: underline; }
+.post-media, .post-links { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.media-link, .post-link { font-size: .82rem; color: #1d9bf0; text-decoration: none;
+  background: #f2f8fe; border: 1px solid #d6e9fb; border-radius: 8px; padding: 3px 9px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.media-link:hover, .post-link:hover { text-decoration: underline; }
+.article { border: 1px solid #e1e8ed; border-left: 3px solid #1d9bf0; border-radius: 8px;
+  background: #fbfdff; padding: 10px 12px; margin-bottom: 8px; }
+.article-title { font-weight: 700; margin-bottom: 4px; }
+.article-body summary { cursor: pointer; color: #1d9bf0; font-size: .85rem; }
+.article-text { margin-top: 8px; padding-top: 8px; border-top: 1px solid #eef3f6;
+  white-space: normal; word-wrap: break-word; max-height: 420px; overflow-y: auto; }
 .error-card { padding: 14px 16px; background: #fdf6f5; }
 .error-reason { color: #b3261e; font-weight: 600; margin-bottom: 6px; }
 .hint { color: #657786; font-size: .85rem; }
@@ -155,22 +167,109 @@ footer { text-align: center; color: #8a99a8; font-size: .8rem; padding: 20px; }
 """.strip()
 
 
+def _fmt_count(n: int) -> str:
+    """Abbreviate large engagement counts for compact display (1.2K, 3.4M)."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "0"
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}K".replace(".0K", "K")
+    return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+
+
+def _render_media(media: List[dict]) -> str:
+    """Render attached media as labeled links (not embedded — keeps the page
+    self-contained and offline-safe; no remote image pings)."""
+    items = []
+    for m in media:
+        if not isinstance(m, dict):
+            continue
+        url = m.get("url") or ""
+        if not url:
+            continue
+        mtype = str(m.get("type") or "media")
+        icon = "&#127909;" if any(k in mtype.lower() for k in ("video", "gif")) else "&#128247;"
+        w, h = m.get("width"), m.get("height")
+        dims = f" {w}×{h}" if w and h else ""
+        href = html.escape(str(url), quote=True)
+        label = html.escape(mtype + dims)
+        items.append(
+            f'<a class="media-link" href="{href}" target="_blank" rel="noopener">{icon} {label} &#8599;</a>'
+        )
+    if not items:
+        return ""
+    return '      <div class="post-media">' + " ".join(items) + "</div>"
+
+
+def _render_links(urls: List[str]) -> str:
+    """Render outbound links as a compact list of clickable chips."""
+    items = []
+    for u in urls:
+        if not isinstance(u, str) or not u:
+            continue
+        href = html.escape(u, quote=True)
+        disp = html.escape(u if len(u) <= 60 else u[:57] + "...")
+        items.append(
+            f'<a class="post-link" href="{href}" target="_blank" rel="noopener">&#128279; {disp}</a>'
+        )
+    if not items:
+        return ""
+    return '      <div class="post-links">' + " ".join(items) + "</div>"
+
+
+def _render_article(post: Post) -> str:
+    """Render an X Article: title headline plus the full body in a collapsible block."""
+    title = html.escape(post.article_title)
+    if post.article_text:
+        body = html.escape(post.article_text).replace("\n", "<br>")
+        chars = f"{len(post.article_text):,}"
+        return (
+            '      <div class="article">\n'
+            f'        <div class="article-title">&#128196; {title}</div>\n'
+            f'        <details class="article-body"><summary>Read full article &middot; {chars} chars</summary>\n'
+            f'        <div class="article-text">{body}</div></details>\n'
+            '      </div>'
+        )
+    return (
+        '      <div class="article">\n'
+        f'        <div class="article-title">&#128196; {title}</div>\n'
+        '        <div class="hint">(article body could not be fetched)</div>\n'
+        '      </div>'
+    )
+
+
 def _render_post(post: Post, now: datetime) -> str:
     text = html.escape(post.text).replace("\n", "<br>")
     rel = html.escape(format_relative_time(post.created_at, now))
     absolute = html.escape(format_absolute_time(post.created_at))
     permalink = html.escape(post.permalink, quote=True)
-    return (
-        '    <article class="post">\n'
-        f'      <div class="post-text">{text}</div>\n'
+
+    blocks = [f'      <div class="post-text">{text}</div>']
+    if post.article_title:
+        blocks.append(_render_article(post))
+    if post.media:
+        blocks.append(_render_media(post.media))
+    if post.urls:
+        blocks.append(_render_links(post.urls))
+
+    stats = [
+        f'        <span class="stat">&#9829; {_fmt_count(post.likes)}</span>',
+        f'        <span class="stat">&#8646; {_fmt_count(post.retweets)}</span>',
+        f'        <span class="stat">&#128172; {_fmt_count(post.replies)}</span>',
+    ]
+    if post.views:
+        stats.append(f'        <span class="stat">&#128065; {_fmt_count(post.views)}</span>')
+    blocks.append(
         '      <div class="post-meta">\n'
         f'        <span class="time" title="{absolute}">{rel}</span>\n'
-        f'        <span class="stat">&#9829; {post.likes}</span>\n'
-        f'        <span class="stat">&#8646; {post.retweets}</span>\n'
+        + "\n".join(stats) + "\n"
         f'        <a class="permalink" href="{permalink}" target="_blank" rel="noopener">open &#8599;</a>\n'
-        '      </div>\n'
-        '    </article>'
+        '      </div>'
     )
+    return '    <article class="post">\n' + "\n".join(blocks) + "\n    </article>"
 
 
 def _render_account(result: AccountResult, now: datetime) -> str:

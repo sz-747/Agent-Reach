@@ -491,6 +491,47 @@ class TestMain:
         assert seen["count"] == 3
 
 
+class TestRenderRichContent:
+    def _post(self, **kw):
+        base = dict(text="hi", created_at="2026-06-05T11:00:00+00:00", likes=1, retweets=0,
+                    permalink="https://x.com/a/status/1")
+        base.update(kw)
+        return Post(**base)
+
+    def test_media_rendered_as_link_not_embedded_image(self):
+        post = self._post(media=[{"type": "photo", "url": "https://pbs.example/img.jpg",
+                                  "width": 1200, "height": 800}])
+        doc = render_html([_result(posts=[post])], GEN_AT)
+        assert "https://pbs.example/img.jpg" in doc
+        assert "<img" not in doc  # links only — keeps the page self-contained / offline
+        assert "1200" in doc and "800" in doc
+
+    def test_outbound_links_rendered(self):
+        post = self._post(urls=["https://example.com/article"])
+        doc = render_html([_result(posts=[post])], GEN_AT)
+        assert "https://example.com/article" in doc
+        assert "post-link" in doc
+
+    def test_article_title_and_body_rendered(self):
+        post = self._post(text="https://t.co/x", article_title="My Essay",
+                          article_text="line one\nline two")
+        doc = render_html([_result(posts=[post])], GEN_AT)
+        assert "My Essay" in doc
+        assert "line one" in doc and "line two" in doc
+        assert "<details" in doc  # body is collapsible
+
+    def test_article_body_is_escaped(self):
+        post = self._post(article_title="T", article_text="<script>evil()</script>")
+        doc = render_html([_result(posts=[post])], GEN_AT)
+        assert "<script>evil()</script>" not in doc
+        assert "&lt;script&gt;" in doc
+
+    def test_views_shown_abbreviated(self):
+        post = self._post(views=1500)
+        doc = render_html([_result(posts=[post])], GEN_AT)
+        assert "1.5K" in doc
+
+
 class TestIntegration:
     def test_end_to_end_with_mocked_subprocess(self, tmp_path, monkeypatch):
         """No mocks on the filter/normalize/render chain — only the subprocess."""

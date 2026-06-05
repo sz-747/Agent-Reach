@@ -149,9 +149,15 @@ def resolve_handles(handles: Optional[Iterable[str]], file: Any) -> List[str]:
 class Post:
     """A single normalized, display-ready original post.
 
-    ``id`` and ``handle`` are appended last (with defaults) so existing positional
-    construction — ``Post(text, created_at, likes, retweets, permalink)`` — keeps
-    working; :func:`normalize_post` populates them by keyword.
+    The richer fields (``replies`` onward) are all appended last with defaults so
+    existing positional construction — ``Post(text, created_at, likes, retweets,
+    permalink)`` and ``Post(..., id, handle)`` — keeps working; :func:`normalize_post`
+    populates the rest by keyword.
+
+    ``media``/``urls`` and the extended metrics come free in the ``user-posts``
+    payload (we previously discarded them). ``article_title`` is detected from the
+    same payload; ``article_text`` (the full X Article body) requires one extra
+    ``twitter article`` call and is filled in by :func:`fetch_handle`.
     """
 
     text: str
@@ -161,6 +167,15 @@ class Post:
     permalink: str
     id: str = ""
     handle: str = ""
+    replies: int = 0
+    quotes: int = 0
+    views: int = 0
+    bookmarks: int = 0
+    media: List[dict] = field(default_factory=list)
+    urls: List[str] = field(default_factory=list)
+    lang: str = ""
+    article_title: str = ""
+    article_text: str = ""
 
 
 @dataclass
@@ -303,21 +318,70 @@ def filter_original_posts(items: List[dict]) -> List[dict]:
     return originals
 
 
+def _normalize_media(item: dict) -> List[dict]:
+    """Pull the media list (photos/videos/gifs) into a clean, stable shape. Pure.
+
+    twitter-cli emits ``media: [{type, url, width, height}, ...]``; missing or
+    malformed entries are skipped so this never raises.
+    """
+    raw = item.get("media")
+    out: List[dict] = []
+    if isinstance(raw, list):
+        for m in raw:
+            if not isinstance(m, dict):
+                continue
+            url = str(m.get("url") or m.get("media_url_https") or "")
+            if not url:
+                continue
+            out.append({
+                "type": str(m.get("type") or "media"),
+                "url": url,
+                "width": _to_int(m.get("width")),
+                "height": _to_int(m.get("height")),
+            })
+    return out
+
+
+def _normalize_urls(item: dict) -> List[str]:
+    """Pull outbound links into a flat list of URL strings. Pure.
+
+    twitter-cli emits ``urls`` as a list of strings; tolerate the raw x.com shape
+    (dicts with ``expanded_url``/``url``) defensively.
+    """
+    raw = item.get("urls")
+    out: List[str] = []
+    if isinstance(raw, list):
+        for u in raw:
+            if isinstance(u, str) and u:
+                out.append(u)
+            elif isinstance(u, dict):
+                val = u.get("expanded_url") or u.get("expandedUrl") or u.get("url")
+                if val:
+                    out.append(str(val))
+    return out
+
+
 def normalize_post(item: dict, handle: str) -> Post:
-    """Map a twitter-cli tweet dict to the small :class:`Post` model. Pure.
+    """Map a twitter-cli tweet dict to the :class:`Post` model. Pure.
 
     Tolerant of missing fields and of both the twitter-cli camelCase shape and a
-    raw snake_case shape (counts default to 0).
+    raw snake_case shape (counts default to 0). ``article_text`` is left empty
+    here — it is an extra fetch and is filled in by :func:`fetch_handle`.
     """
     metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
     likes = _to_int(metrics.get("likes", item.get("favorite_count", item.get("favoriteCount"))))
     retweets = _to_int(metrics.get("retweets", item.get("retweet_count", item.get("retweetCount"))))
+    replies = _to_int(metrics.get("replies", item.get("reply_count", item.get("replyCount"))))
+    quotes = _to_int(metrics.get("quotes", item.get("quote_count", item.get("quoteCount"))))
+    views = _to_int(metrics.get("views", item.get("view_count", item.get("viewCount"))))
+    bookmarks = _to_int(metrics.get("bookmarks", item.get("bookmark_count", item.get("bookmarkCount"))))
     created_at = item.get("createdAtISO") or item.get("createdAt") or item.get("created_at") or ""
     tweet_id = str(item.get("id") or item.get("id_str") or "")
     # URL-encode the handle for the path segment so an unusual follow-list entry
     # can't produce a malformed link (handles are normally [A-Za-z0-9_] only).
     handle_path = _urlquote(handle, safe="")
     permalink = f"https://x.com/{handle_path}/status/{tweet_id}" if tweet_id else f"https://x.com/{handle_path}"
+    article_title = str(item.get("articleTitle") or item.get("article_title") or "")
     return Post(
         text=_post_text(item),
         created_at=created_at,
@@ -326,6 +390,15 @@ def normalize_post(item: dict, handle: str) -> Post:
         permalink=permalink,
         id=tweet_id,
         handle=handle,
+        replies=replies,
+        quotes=quotes,
+        views=views,
+        bookmarks=bookmarks,
+        media=_normalize_media(item),
+        urls=_normalize_urls(item),
+        lang=str(item.get("lang") or ""),
+        article_title=article_title,
+        article_text="",
     )
 
 
@@ -339,6 +412,41 @@ def extract_display_name(items: List[dict], handle: str) -> str:
                 if name:
                     return str(name)
     return "@" + handle
+
+
+def fetch_article_text(
+    tweet_id: str,
+    env: dict,
+    timeout: int = 60,
+    twitter_exe: Optional[str] = None,
+) -> str:
+    """Fetch an X Article's full body via ``twitter article <id>``.
+
+    Returns the article body string, or ``""`` on any failure (no exe, timeout,
+    non-zero exit, error envelope, missing field). Never raises — a missing body
+    must not abort the surrounding post fetch, it just leaves ``article_text`` empty.
+
+    twitter-cli wraps the article as ``{"ok": true, "data": {... "articleText": ...}}``;
+    tolerate a bare object too.
+    """
+    if not tweet_id:
+        return ""
+    exe = twitter_exe or resolve_twitter_exe()
+    if not exe:
+        return ""
+    cmd = [exe, "article", str(tweet_id), "--json"]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace",
+            env=env, timeout=timeout,
+        )
+    except Exception:  # timeout / OS error — best-effort only
+        return ""
+    data = _extract_json(proc.stdout or "")
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return ""
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    return str(payload.get("articleText") or payload.get("article_text") or "")
 
 
 def fetch_handle(
@@ -405,6 +513,12 @@ def fetch_handle(
     display_name = extract_display_name(items, handle)
     originals = filter_original_posts(items)
     posts = [normalize_post(item, handle) for item in originals][:count]
+    # X Article posts carry only a t.co link in `text`; the body is a separate
+    # fetch. Only the kept originals that are actually articles trigger a call, so
+    # the extra API cost is bounded (typically zero — articles are rare).
+    for post in posts:
+        if post.article_title:
+            post.article_text = fetch_article_text(post.id, env, timeout=timeout, twitter_exe=exe)
     return AccountResult(handle, display_name, posts, None, len(posts))
 
 
@@ -444,8 +558,10 @@ def post_to_dict(post: Post) -> dict:
     """Serialize a :class:`Post` to the stable schema consumers depend on.
 
     Core fields ``id``/``handle``/``text``/``created_at``/``url`` insulate
-    consumers from twitter-cli's shape; ``likes``/``retweets`` are included since
-    they are already normalized.
+    consumers from twitter-cli's shape. The remaining fields are additive:
+    the full metric set, attached ``media``/``urls``, ``lang``, and the X Article
+    fields. ``is_article`` is a convenience flag derived from ``article_title``;
+    ``article_text`` carries the full long-form body (empty for normal posts).
     """
     return {
         "id": post.id,
@@ -455,6 +571,16 @@ def post_to_dict(post: Post) -> dict:
         "url": post.permalink,
         "likes": post.likes,
         "retweets": post.retweets,
+        "replies": post.replies,
+        "quotes": post.quotes,
+        "views": post.views,
+        "bookmarks": post.bookmarks,
+        "media": post.media,
+        "urls": post.urls,
+        "lang": post.lang,
+        "is_article": bool(post.article_title or post.article_text),
+        "article_title": post.article_title,
+        "article_text": post.article_text,
     }
 
 
