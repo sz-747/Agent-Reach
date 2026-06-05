@@ -3,6 +3,7 @@
 
 import shutil
 import subprocess
+
 from .base import Channel
 
 
@@ -18,7 +19,15 @@ class TwitterChannel(Channel):
         return "x.com" in d or "twitter.com" in d
 
     def check(self, config=None):
-        # Prefer twitter-cli, fallback to bird/birdx
+        # The active X fetch backend (config ``x_backend``, default twitter_cli)
+        # decides what "ready" means. The twscrape backend is opt-in (the native-x
+        # extra), so when it is selected we report its readiness instead of the
+        # twitter-cli binary's — and flag a selected-but-uninstalled extra before a
+        # fetch hits it.
+        if self._active_backend(config) == "twscrape":
+            return self._check_twscrape_backend()
+
+        # Default path (unchanged): prefer twitter-cli, fall back to bird/birdx.
         twitter = shutil.which("twitter")
         bird = shutil.which("bird") or shutil.which("birdx")
 
@@ -33,6 +42,32 @@ class TwitterChannel(Channel):
                 "or:\n"
                 "  uv tool install twitter-cli"
             )
+
+    def _active_backend(self, config=None) -> str:
+        """Resolve the configured X fetch backend name (default ``twitter_cli``)."""
+        try:
+            from agent_reach.config import DEFAULT_X_BACKEND, Config
+
+            cfg = config if config is not None else Config()
+            return str(cfg.get("x_backend", DEFAULT_X_BACKEND)).lower()
+        except Exception:
+            return "twitter_cli"
+
+    def _check_twscrape_backend(self):
+        """Report readiness of the opt-in twscrape backend (native-x extra)."""
+        try:
+            import twscrape  # noqa: F401  (presence probe only)
+        except ImportError:
+            return "warn", (
+                "X backend is set to 'twscrape' but the native-x extra is not installed.\n"
+                "  Fix: pip install agent-reach[native-x]\n"
+                "  Or set x_backend back to twitter_cli (the default) in "
+                "~/.agent-reach/config.yaml"
+            )
+        return "ok", (
+            "X backend 'twscrape' active (native-x extra installed; cookie-seeded, "
+            "in-process fetch). twitter_cli remains the default fallback."
+        )
 
     def _check_twitter_cli(self, binary: str):
         try:
