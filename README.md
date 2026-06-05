@@ -107,6 +107,79 @@ Exit codes: `0` all accounts fetched, `1` partial (page still written), `2` setu
 
 ---
 
+## Use from another agent (MCP)
+
+The X Board proves the fetch works for **you**. The MCP server exposes the same fetch to **another AI agent** — so a consuming agent (Claude Code, Claude Desktop, any MCP client) can pull a follow-list's recent posts on demand and decide what to do with them. No database, no persistence: the tools return JSON and the consumer owns it.
+
+**Prerequisites** (same machine the consuming agent runs on):
+
+```bash
+pip install agent-reach[mcp]      # the MCP server deps
+agent-reach configure             # store your X cookies once (burner account)
+agent-reach doctor                # confirm twitter-cli is on PATH and cookies are set
+```
+
+**Register the server** with the consuming agent. Claude Code:
+
+```bash
+claude mcp add agent-reach -- python -m agent_reach.integrations.mcp_server
+```
+
+…or, for an MCP client that reads a JSON config (Claude Desktop, mcporter):
+
+```json
+{
+  "mcpServers": {
+    "agent-reach": {
+      "command": "python",
+      "args": ["-m", "agent_reach.integrations.mcp_server"]
+    }
+  }
+}
+```
+
+**Tools**
+
+| Tool | Signature | Returns |
+|------|-----------|---------|
+| `fetch_follows` | `fetch_follows(handles?: list[str], count?: int = 10)` | Recent original posts for each handle. Omit `handles` to use the saved follow-list at `~/.agent-reach/follow.txt`. |
+| `fetch_user_posts` | `fetch_user_posts(handle: str, count?: int = 10)` | Recent original posts for one handle. |
+
+Both return **original posts only** (no replies or reposts) in a stable, project-owned schema, so upstream `twitter-cli` changes don't break consumers. A per-handle failure is carried as a structured `error` marker on that account — one rate-limited handle never sinks the whole call.
+
+```jsonc
+// fetch_follows(handles=["OpenAI"], count=1)
+{
+  "ok": true,
+  "count": 1,
+  "accounts": [
+    {
+      "handle": "OpenAI",
+      "display_name": "OpenAI",
+      "fetched_count": 1,
+      "error": null,
+      "posts": [
+        {
+          "id": "1799...",
+          "handle": "OpenAI",
+          "text": "…",
+          "created_at": "2026-06-05T10:00:00+00:00",
+          "url": "https://x.com/OpenAI/status/1799...",
+          "likes": 1234,
+          "retweets": 56
+        }
+      ]
+    }
+  ]
+}
+```
+
+> 🧠 **Keep `count` small.** Every post lands in the consuming agent's context window. The default is **10** per account and the hard ceiling is **50** — asking for more is clamped, not honored.
+>
+> 🔒 Cookies never appear in tool output. The server reads them from `~/.agent-reach/config.yaml`, exactly like the X Board.
+
+---
+
 ## Security
 
 | Measure | Details |
